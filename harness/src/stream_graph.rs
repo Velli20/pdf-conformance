@@ -9,7 +9,9 @@ use pdf_document::{document::PdfDocument, page::PdfPage};
 use pdf_font::PdfFontSpec;
 use pdf_object_reader::{ObjectHandle, pdf_name::PdfName};
 use pdf_resources::{
-    external_graphics_state::ExternalGraphicsStateKey, pattern::Pattern, resource::Resource,
+    external_graphics_state::ExternalGraphicsStateKey,
+    pattern::{Pattern, TilingPattern},
+    resource::Resource,
     resources::Resources,
 };
 use std::{collections::HashSet, fmt::Write as _, sync::Arc};
@@ -259,11 +261,11 @@ fn pattern_node(name: String, handle: &ObjectHandle<Pattern>) -> Result<Option<N
     let pattern = handle
         .get()
         .map_err(|error| format!("pattern /{name}: unreadable ({error})"))?;
-    let Pattern::Tiling {
+    let Pattern::Tiling(TilingPattern {
         resources,
         content_stream,
         ..
-    } = pattern.as_ref()
+    }) = pattern.as_ref()
     else {
         return Ok(None);
     };
