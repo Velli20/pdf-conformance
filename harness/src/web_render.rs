@@ -4,7 +4,11 @@
 //! A run starts one [`WebHost`]: it builds the `web-canvas` WebAssembly package when Safe-PDF
 //! renders in the browser, serves the harness pages and their files on a loopback port, and
 //! launches the Chrome installed on the machine. Nothing is downloaded. Each page worker then
-//! opens its own tab with [`screenshot`], renders the page there and screenshots it.
+//! opens its own window with [`screenshot`], renders the page there and screenshots it.
+//!
+//! Both harness pages draw across animation frames, which Chrome stops for a hidden page. A tab
+//! that shared a window with the workers' later tabs went hidden and stalled, so every page gets
+//! a window of its own and stays visible.
 
 use crate::{
     corpus,
@@ -467,7 +471,7 @@ impl Drop for Browser {
     }
 }
 
-/// A browser tab; closed when dropped.
+/// A browser tab in a window of its own; closed when dropped.
 struct Tab {
     devtools: String,
     id: String,
@@ -475,21 +479,26 @@ struct Tab {
 }
 
 impl Tab {
-    /// Opens a blank tab and names it on stderr for the harness.
+    /// Opens a blank tab in a new window, where other workers' tabs cannot hide it, and names
+    /// it on stderr for the harness.
     fn open(devtools: &str) -> Result<Self> {
-        let created: Value =
-            serde_json::from_str(&http(devtools, "PUT", "/json/new?about:blank")?)?;
-        let field = |name: &str| {
-            created
-                .get(name)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| anyhow!("new tab without `{name}`"))
-        };
+        let version: Value = serde_json::from_str(&http(devtools, "GET", "/json/version")?)?;
+        let browser = version
+            .get("webSocketDebuggerUrl")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("browser without `webSocketDebuggerUrl`"))?;
+        let created = Session::connect(browser)?.call(
+            "Target.createTarget",
+            json!({ "url": "about:blank", "newWindow": true }),
+        )?;
+        let id = created
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("new tab without `targetId`"))?;
         let tab = Self {
             devtools: devtools.to_owned(),
-            id: field("id")?,
-            socket: field("webSocketDebuggerUrl")?,
+            id: id.to_owned(),
+            socket: format!("ws://{devtools}/devtools/page/{id}"),
         };
         eprintln!("{TARGET_MARKER}{}", tab.id);
         Ok(tab)
