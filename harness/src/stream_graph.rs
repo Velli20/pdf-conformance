@@ -9,7 +9,7 @@ use pdf_document::{document::PdfDocument, page::PdfPage};
 use pdf_font::PdfFontSpec;
 use pdf_object_reader::{ObjectHandle, pdf_name::PdfName};
 use pdf_resources::{
-    external_graphics_state::ExternalGraphicsStateKey,
+    external_graphics_state::{ExternalGraphicsState, SoftMaskSelection},
     pattern::{Pattern, TilingPattern},
     resource::Resource,
     resources::Resources,
@@ -288,18 +288,18 @@ fn pattern_node(name: String, handle: &ObjectHandle<Pattern>) -> Result<Option<N
 /// Returns the forms drawing the soft masks an external graphics state sets.
 fn soft_mask_nodes(
     name: String,
-    handle: &ObjectHandle<pdf_resources::external_graphics_state::ExternalGraphicsState>,
+    handle: &ObjectHandle<ExternalGraphicsState>,
 ) -> Vec<Result<Node, String>> {
     let state = match handle.get() {
         Ok(state) => state,
         Err(error) => return vec![Err(format!("graphics state /{name}: unreadable ({error})"))],
     };
     state
-        .params
+        .soft_mask
         .iter()
-        .filter_map(|param| match param {
-            ExternalGraphicsStateKey::SoftMask(Some(mask)) => Some(mask),
-            _ => None,
+        .filter_map(|selection| match selection {
+            SoftMaskSelection::Mask(mask) => Some(mask),
+            SoftMaskSelection::Remove => None,
         })
         .map(|mask| {
             let mask = mask
