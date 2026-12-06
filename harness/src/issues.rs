@@ -120,6 +120,7 @@ impl Group<'_> {
     /// Returns the status named by the signature.
     pub fn status(&self) -> Status {
         [
+            Status::FontSubstitution,
             Status::Mismatch,
             Status::RenderError,
             Status::ReadError,

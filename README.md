@@ -259,8 +259,10 @@ cluster, filed as one issue.
   `compare`, `regions`, `write`) is labelled `harness` rather than `crash`.
 - **`font_substitution`**: every difference on the page is text, in a document that uses
   non-embedded fonts. Renderers substitute such fonts differently, so these pages are
-  expected to differ. They are counted in TRIAGE.md and the viewer but are not failures and
-  are not filed.
+  expected to differ. They are counted in TRIAGE.md and the viewer but are not failures.
+  They are still filed, as `low-priority` issues grouped by region class
+  (`font_substitution: <class> / text (non-embedded font)`), because the face Safe-PDF picks
+  can be wrong.
 - **`reference_outlier`**: the page differs from PDFium, while both pdf.js and WebKit agree with
   Safe-PDF within the tolerance. Counted as expected and not filed as an issue, while keeping
   its images and `summary.md` for inspection in `index.html`.
@@ -337,9 +339,10 @@ PDFs that have no goldens.
   fail them on render regressions against the baselines.
 - **Issue lifecycle:**
   - One issue per cause across both corpora, labelled `conformance`, `conformance:<corpus>`,
-    `area:<crate>` when the error's crate is known, and `crash`, `harness`, `regression` or
-    `reference-disputed` where they apply. At most 15 new issues per run; the rest follow in
-    later runs, worst status first.
+    `area:<crate>` when the error's crate is known, and `crash`, `harness`, `regression`,
+    `reference-disputed` or `low-priority` (font substitution) where they apply. At most 15 new
+    issues per run; the rest follow in later runs, worst status first, so font-substitution
+    issues come last.
   - Each body opens with an alert and a table of facts, links the suspect source line in
     Safe-PDF (GitHub shows it as a snippet), shows one case's images from Pages, lists the
     cases with viewer, summary and PDF links, gives the `repro` and `verify` commands, and ends

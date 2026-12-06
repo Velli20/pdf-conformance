@@ -279,6 +279,15 @@ pub fn is_font_substitution(output: &PageOutput, non_embedded_fonts: bool) -> bo
         && output.regions.iter().all(is_text)
 }
 
+/// Signature of a font-substitution page: the class of its first differing text region.
+pub fn font_substitution(output: &PageOutput) -> String {
+    let class = output
+        .regions
+        .first()
+        .map_or("scattered", |region| region.class.as_str());
+    format!("font_substitution: {class} / text (non-embedded font)")
+}
+
 /// Returns the paint features of a draw call that are likely to explain a difference.
 fn draw_features(draw: &DrawRef) -> Vec<String> {
     let detail = draw.detail.as_str();
