@@ -164,7 +164,7 @@ pub fn build(options: &RunOptions, results: &[CaseResult], baseline: &Baseline) 
             .iter()
             .map(|page| {
                 bump(&mut page_totals, page.status.as_str());
-                if page.status.is_failure()
+                if page.status.is_filed()
                     && let Some(signature) = &page.signature
                 {
                     add_to_cluster(signature);
@@ -486,7 +486,7 @@ fn triage(index: &Index) -> Result<String> {
         writeln!(
             text,
             "{substituted} pages differ only in text drawn with non-embedded fonts, which renderers substitute differently. \
-             They are reported as `font_substitution`, count as expected, and are not filed as issues.\n"
+             They are reported as `font_substitution`, count as expected, and are filed as low-priority issues.\n"
         )?;
     }
     if index.reference_outliers > 0 {

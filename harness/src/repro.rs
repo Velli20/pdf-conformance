@@ -349,7 +349,7 @@ fn rerun(args: &ReproArgs, pages_repo: &str, selection: &Selection) -> Result<bo
         let signatures: Vec<&String> = case
             .pages
             .iter()
-            .filter(|page| page.status.is_failure())
+            .filter(|page| page.status.is_filed())
             .filter_map(|page| page.signature.as_ref())
             .chain(case.signature.as_ref())
             .collect();

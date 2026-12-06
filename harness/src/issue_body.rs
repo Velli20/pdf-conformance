@@ -133,6 +133,9 @@ pub fn title(group: &Group<'_>) -> String {
         .map_or(group.signature.as_str(), |(_, rest)| rest);
     let title = match status {
         Status::Mismatch => format!("Render differs: {}", describe_mismatch(rest)),
+        Status::FontSubstitution => {
+            format!("Substituted font differs: {}", describe_mismatch(rest))
+        }
         Status::ReadError => format!("Read error: {}", strip_origin(rest)),
         Status::RenderError => format!("Render error: {}", strip_origin(rest)),
         _ => {
@@ -211,6 +214,9 @@ pub fn labels(group: &Group<'_>) -> Vec<String> {
             .to_owned(),
         );
     }
+    if group.status() == Status::FontSubstitution {
+        labels.push("low-priority".to_owned());
+    }
     if group.regressed() {
         labels.push("regression".to_owned());
     }
@@ -234,6 +240,11 @@ pub fn label_style(label: &str) -> (&'static str, String) {
         ),
         "reference" => ("fbca04", "The PDFium reference failed".to_owned()),
         "regression" => ("d93f0b", "Worse than the recorded baseline".to_owned()),
+        "low-priority" => (
+            "ededed",
+            "Text in non-embedded fonts differs; renderers substitute such fonts differently"
+                .to_owned(),
+        ),
         "reference-disputed" => (
             "bfd4f2",
             "pdf.js and WebKit agree with Safe-PDF on every failing page; PDFium may be wrong"
@@ -420,6 +431,14 @@ fn headline(text: &mut String, group: &Group<'_>) -> Result<()> {
         Status::Mismatch => (
             "NOTE",
             format!("Safe-PDF's render differs from PDFium's on {pages} in {docs}."),
+        ),
+        Status::FontSubstitution => (
+            "NOTE",
+            format!(
+                "Only text in non-embedded fonts differs from PDFium on {pages} in {docs}. \
+                 Low priority: renderers substitute such fonts differently, but the face \
+                 Safe-PDF picks (serif or sans, italic, bold) or its glyph widths may be wrong."
+            ),
         ),
         _ => {
             let stage = signature::signature_stage(&group.signature).unwrap_or("startup");
@@ -682,7 +701,7 @@ fn example(
             )?;
         }
     }
-    if status == Status::Mismatch
+    if matches!(status, Status::Mismatch | Status::FontSubstitution)
         && let Some(output) = page_output(entry)
     {
         regions(text, output)?;

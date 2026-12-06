@@ -231,7 +231,7 @@ fn page_section(
     if page.status == Status::FontSubstitution {
         writeln!(
             text,
-            "- Only text differs, and the document uses non-embedded fonts that renderers substitute differently. Expected, not a failure."
+            "- Only text differs, and the document uses non-embedded fonts that renderers substitute differently. Expected, not a failure; filed as a low-priority issue."
         )?;
     }
     if page.status == Status::ReferenceOutlier {

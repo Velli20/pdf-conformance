@@ -324,7 +324,7 @@ pub enum Status {
     /// Safe-PDF matches the reference within tolerance.
     Pass,
     /// Only text differs, in a document with non-embedded fonts that renderers substitute
-    /// differently. Expected, so not a failure.
+    /// differently. Expected, so not a failure, but filed as a low-priority issue.
     FontSubstitution,
     /// Differs from PDFium, but every context renderer (pdf.js and WebKit) agrees with
     /// Safe-PDF. Expected, so not a failure.
@@ -372,6 +372,12 @@ impl Status {
                 | Self::NoReference
                 | Self::Unavailable
         )
+    }
+
+    /// Returns true when pages with the status are filed as issues: every failure, and
+    /// font substitutions at low priority, since the substitute Safe-PDF picks may be wrong.
+    pub fn is_filed(self) -> bool {
+        self.is_failure() || self == Self::FontSubstitution
     }
 
     /// Returns a severity rank; higher is worse.

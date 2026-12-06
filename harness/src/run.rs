@@ -541,7 +541,10 @@ pub fn page_verdict(
             if metrics.mismatch > tolerance
                 && signature::is_font_substitution(output, non_embedded_fonts) =>
         {
-            (Status::FontSubstitution, None)
+            (
+                Status::FontSubstitution,
+                Some(signature::font_substitution(output)),
+            )
         }
         Some(metrics) if metrics.mismatch > tolerance && output.reference_outlier() => {
             (Status::ReferenceOutlier, None)
