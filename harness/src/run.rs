@@ -384,12 +384,12 @@ impl CaseRun {
                 page.status = Status::ReadError;
                 page.signature.clone_from(&result.signature);
             }
-            if !page.status.is_failure() {
+            if !page.status.is_failure() && page.status != Status::ReferenceOutlier {
                 let _ = fs::remove_file(self.case_out.join(worker::streams_file(page.page)));
             }
             result.pages.push(page);
         }
-        // Only failing pages keep evidence; a case without any gets no bundle.
+        // Only failing and reference-outlier pages keep evidence; a case without any gets no bundle.
         let _ = fs::remove_dir(&self.case_out);
         if result.status != Status::ReadError {
             let worst = result
@@ -414,6 +414,14 @@ impl CaseRun {
                         .any(|page| page.status == Status::FontSubstitution) =>
                 {
                     (Status::FontSubstitution, None)
+                }
+                Some(_)
+                    if result
+                        .pages
+                        .iter()
+                        .any(|page| page.status == Status::ReferenceOutlier) =>
+                {
+                    (Status::ReferenceOutlier, None)
                 }
                 _ => (Status::Pass, None),
             };
@@ -535,6 +543,9 @@ pub fn page_verdict(
         {
             (Status::FontSubstitution, None)
         }
+        Some(metrics) if metrics.mismatch > tolerance && output.reference_outlier() => {
+            (Status::ReferenceOutlier, None)
+        }
         Some(metrics) if metrics.mismatch > tolerance => (
             Status::Mismatch,
             Some(signature::mismatch(output, non_embedded_fonts)),
@@ -588,5 +599,58 @@ pub fn add_pdfium(command: &mut std::process::Command, library: &Path) {
             "LD_LIBRARY_PATH"
         };
         command.env(variable, dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ContextRenderer, ContextScore, Metrics};
+
+    fn score(renderer: ContextRenderer, matches: bool) -> ContextScore {
+        ContextScore {
+            renderer,
+            mismatch: Some(if matches { 0.0005 } else { 0.05 }),
+            matches,
+            error: None,
+            file: None,
+        }
+    }
+
+    fn mismatch_output(context: Vec<ContextScore>) -> PageOutput {
+        PageOutput {
+            metrics: Some(Metrics {
+                mismatch: 0.01,
+                reference_ink: 0.1,
+                safe_ink: 0.1,
+                ..Metrics::default()
+            }),
+            context,
+            ..PageOutput::default()
+        }
+    }
+
+    #[test]
+    fn reference_outlier_requires_two_agreeing_context_renderers() {
+        let both_agree = mismatch_output(vec![
+            score(ContextRenderer::Pdfjs, true),
+            score(ContextRenderer::Webkit, true),
+        ]);
+        assert_eq!(
+            page_verdict(&both_agree, 0.002, false),
+            (Status::ReferenceOutlier, None)
+        );
+
+        let only_one = mismatch_output(vec![score(ContextRenderer::Pdfjs, true)]);
+        assert_eq!(page_verdict(&only_one, 0.002, false).0, Status::Mismatch);
+
+        let one_disagrees = mismatch_output(vec![
+            score(ContextRenderer::Pdfjs, true),
+            score(ContextRenderer::Webkit, false),
+        ]);
+        assert_eq!(
+            page_verdict(&one_disagrees, 0.002, false).0,
+            Status::Mismatch
+        );
     }
 }

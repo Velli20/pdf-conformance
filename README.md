@@ -55,9 +55,10 @@ against it are also drawn by context renderers, and Safe-PDF's image is scored a
 
 Both draw annotations and form fields only for the web renderer's report, as PDFium does. A
 context renderer *agrees* with Safe-PDF when their images differ within the run's tolerance. A
-failing page on which every context renderer agrees is a **reference outlier**: the viewer
-filters for them, `TRIAGE.md` counts them, and an issue whose failing pages are all outliers is
-labelled `reference-disputed`. Context images are written only for failing pages
+page on which **both** pdf.js and WebKit render and agree with Safe-PDF is reported as
+`reference_outlier`: it is counted as expected (not filed as an issue), while still keeping its
+images and `summary.md` so the viewer's *Reference outlier* filter and `TRIAGE.md` list it.
+Context images are written only for pages exceeding the tolerance against the reference
 (`pN-pdfjs.png`, `pN-webkit.png`); `repro` and `verify` never use them.
 
 ## References
@@ -124,30 +125,35 @@ cargo conformance render <pdf> --renderer web            # one page
   annotation kind.
 - **CI.** On `main`, the PDFium corpus is rendered by both renderers.
 
-## Text rasterization
+## Pixel snapping and text rasterization
 
-PDFium and Safe-PDF rasterize text differently, so glyph edges differ on almost every page
-with text. Neither render is wrong:
+PDFium and Safe-PDF rasterize sub-pixel edges and text differently, so fine lines, image borders,
+and glyph edges differ on many pages. Neither render is wrong:
 
-- PDFium (Skia) draws text from cached glyph masks. It snaps each glyph's origin to a whole
-  pixel vertically and to a quarter pixel horizontally. On small text the masks are also darker
-  than the exact outline, by about 10%.
-- Safe-PDF fills each glyph's exact outline at its exact position.
+- PDFium snaps axis-aligned rectangles, hairlines, and image destination bounds to integer device
+  pixels and draws text from cached glyph masks (snapping each glyph's origin to whole pixels
+  vertically and quarter pixels horizontally, with heavier coverage on small text).
+- Safe-PDF (and Canvas 2D / pdf.js / WebKit) anti-aliases fractional coordinates and fills exact
+  glyph outlines at their exact positions.
 
-The result is a sub-pixel shift, constant along a line, plus heavier coverage. The plain
-anti-aliasing and 1 px displacement tests don't catch it, so it used to show as orange and could
-push text-heavy pages over the tolerance.
+To separate sub-pixel snapping from real rendering bugs, pixel comparison accepts:
 
-When a page exceeds the tolerance, the worker therefore takes Safe-PDF's glyph bounds (grown by
-1 px). Inside them it accepts a differing pixel when both images show the same hue and each
-image's darkness lies within the range of the other's 3x3 neighbourhood, widened by
-`GLYPH_COVERAGE_SLACK` (40%, in `src/compare.rs`). Then it decides pass or fail again. Accepted
-pixels are drawn yellow.
+- **1 px displacement & local blend (`displaced`, `within_local_blend`)**: pixels whose color lies
+  on a blend segment present in the other image's 3x3 neighbourhood (both directions), tolerating
+  0.5–1 px snapped edges, resampled image fringes, and colored anti-aliased edges.
+- **Local energy conservation (`local_energy_match`)**: pixels whose 5x5 binomial weighted
+  average matches within tolerance when either both sides contain an edge or the flat side's
+  color appears in the other side's 3x3 neighbourhood. This accepts 1 px snapped solid rules
+  vs. 2 px anti-aliased lines and subtle 1 px seams inside solid fills, while still rejecting
+  missing 1 px lines, merged 1 px gaps, 2 px shifts, wrong hues, and flat fills replacing patterns.
+- **Glyph rasterization (`tolerate_glyph_rasterization`)**: when a page still exceeds the
+  tolerance, Safe-PDF's glyph bounds (grown by 1 px) are re-checked using symmetric contrast
+  ranges (handling dark-on-light and light-on-dark text) and local blend-line hue consistency
+  (handling colored text), widened by `GLYPH_COVERAGE_SLACK` (40%, in `src/compare.rs`). Accepted
+  pixels are drawn yellow.
 
-Differences outside glyph bounds are compared as before, including vector shapes. Safe-PDF snaps
-a solid axis-aligned rectangle to whole pixels without anti-aliasing, so barcode bars stay crisp,
-though their edges may still differ from PDFium's by a pixel. Missing or extra glyphs, wrong glyphs or colors, and shapes off
-by more than a pixel still count.
+Missing or extra glyphs, wrong glyphs or colors, merged barcode gaps, and shapes off by more than
+a pixel still count.
 
 ## Commands
 
@@ -208,9 +214,9 @@ agents. The fix and its unit test land in Safe-PDF.
 
 - `pN-compare.png`: reference | Safe-PDF | diff. Diff colors: red = ink missing in Safe-PDF,
   blue = extra ink in Safe-PDF, magenta = hue differs, orange = same hue but different
-  intensity (shape), yellow = anti-aliasing, 1 px displacement or glyph rasterization (see
-  [Text rasterization](#text-rasterization); tolerated), pale blue
-  hatching = annotation area (not compared), gray = matching.
+  intensity (shape), yellow = anti-aliasing, 1 px displacement/snapping or glyph rasterization
+  (see [Pixel snapping and text rasterization](#pixel-snapping-and-text-rasterization); tolerated),
+  pale blue hatching = annotation area (not compared), gray = matching.
 - Region classes: `missing_ink` / `extra_ink` = one renderer drew nothing there;
   `color_shift` = same shapes, different color; `reshaped` = both drew but glyph shapes or
   geometry differ; `offset` = same content shifted by a few pixels. With the web renderer, a
@@ -255,6 +261,9 @@ cluster, filed as one issue.
   non-embedded fonts. Renderers substitute such fonts differently, so these pages are
   expected to differ. They are counted in TRIAGE.md and the viewer but are not failures and
   are not filed.
+- **`reference_outlier`**: the page differs from PDFium, while both pdf.js and WebKit agree with
+  Safe-PDF within the tolerance. Counted as expected and not filed as an issue, while keeping
+  its images and `summary.md` for inspection in `index.html`.
 
 ## Output
 

@@ -179,7 +179,8 @@ pub fn build(options: &RunOptions, results: &[CaseResult], baseline: &Baseline) 
                     .as_ref()
                     .and_then(|output| output.metrics.as_ref())
                     .map(|metrics| metrics.mismatch);
-                let reference_outlier = page.status.is_failure()
+                let reference_outlier = (page.status.is_failure()
+                    || page.status == Status::ReferenceOutlier)
                     && page
                         .output
                         .as_ref()
@@ -321,7 +322,8 @@ struct ClusterAccumulator {
 
 /// Returns true when a case gets a `summary.md` bundle.
 pub fn needs_bundle(result: &CaseResult) -> bool {
-    result.status.is_failure() || result.pages.iter().any(|page| page.status.is_failure())
+    let keep = |status: Status| status.is_failure() || status == Status::ReferenceOutlier;
+    keep(result.status) || result.pages.iter().any(|page| keep(page.status))
 }
 
 fn bump(map: &mut BTreeMap<String, usize>, key: &str) {
@@ -490,7 +492,8 @@ fn triage(index: &Index) -> Result<String> {
     if index.reference_outliers > 0 {
         writeln!(
             text,
-            "On {} failing pages, every context renderer (pdf.js, WebKit) agrees with Safe-PDF; PDFium may be the odd one out. \
+            "{} pages differ from PDFium while both context renderers (pdf.js, WebKit) agree with Safe-PDF. \
+             They are reported as `reference_outlier`, count as expected, and are not filed as issues. \
              The viewer's *Reference outlier* filter lists them.\n",
             index.reference_outliers
         )?;

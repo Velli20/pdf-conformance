@@ -234,6 +234,12 @@ fn page_section(
             "- Only text differs, and the document uses non-embedded fonts that renderers substitute differently. Expected, not a failure."
         )?;
     }
+    if page.status == Status::ReferenceOutlier {
+        writeln!(
+            text,
+            "- Differs from PDFium, but both pdf.js and WebKit agree with Safe-PDF here. Expected, not a failure."
+        )?;
+    }
     if let Some(signature) = &page.signature
         && page.status.is_failure()
     {

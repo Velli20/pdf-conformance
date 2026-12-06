@@ -24,7 +24,7 @@ const DEPTH_LIMIT: usize = 40;
 /// Identity of a node: its indirect object, or the address of a direct value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum NodeKey {
-    Object(usize, usize),
+    Object(u32, u16),
     Direct(usize),
 }
 
