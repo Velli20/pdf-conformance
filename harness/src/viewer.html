@@ -40,6 +40,7 @@ td.id { word-break: break-all; }
 .status { font-weight: 600; }
 .status.pass { color: var(--good); } .status.mismatch { color: var(--warn); }
 .status.font_substitution { color: var(--muted); }
+.status.reference_outlier { color: var(--accent); }
 .status.render_error, .status.read_error, .status.crash, .status.timeout { color: var(--bad); }
 .delta.regressed { color: var(--bad); font-weight: 600; } .delta.improved { color: var(--good); }
 #detail { overflow: auto; padding: 12px 16px; }
@@ -72,7 +73,7 @@ code { font-size: 12px; background: var(--bg); padding: 1px 4px; border-radius: 
   <div class="meta" id="meta"></div>
 </header>
 <div class="controls">
-  <select id="status"><option value="failing">Failing pages</option><option value="font_substitution">Font substitution (expected)</option><option value="all">All pages</option></select>
+  <select id="status"><option value="failing">Failing pages</option><option value="font_substitution">Font substitution (expected)</option><option value="reference_outlier">Reference outlier (expected)</option><option value="all">All pages</option></select>
   <select id="delta"><option value="">Any baseline change</option><option value="regressed">Regressed</option>
     <option value="improved">Improved</option><option value="new">New</option><option value="unchanged">Unchanged</option></select>
   <select id="signature"><option value="">All signatures</option></select>
@@ -106,7 +107,7 @@ for (const c of data.cases) {
   if (c.pages.length === 0) rows.push({ c, p: null, status: c.status, mismatch: null, signature: c.signature, delta: c.delta });
   for (const p of c.pages) rows.push({ c, p, status: p.status, mismatch: p.mismatch, signature: p.signature, delta: p.delta, outlier: !!p.reference_outlier });
 }
-const failing = (s) => !["pass", "font_substitution", "no_reference", "unavailable"].includes(s);
+const failing = (s) => !["pass", "font_substitution", "reference_outlier", "no_reference", "unavailable"].includes(s);
 $("title").textContent = `${data.corpus} conformance`;
 $("meta").textContent = `${data.pdfium} · pass ≤ ${(data.tolerance * 100).toFixed(2)}% · ` +
   Object.entries(data.totals).map(([k, v]) => `${v} ${k}`).join(", ");

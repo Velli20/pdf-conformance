@@ -191,10 +191,11 @@ pub struct PageOutput {
 }
 
 impl PageOutput {
-    /// Returns true when every context renderer agrees with Safe-PDF, so the reference is
-    /// the odd one out. False when no context renderer drew the page.
+    /// Returns true when at least two context renderers (both pdf.js and WebKit) scored the
+    /// page and every one of them agrees with Safe-PDF, so the reference is the odd one out.
+    /// Requiring two independent engines prevents a single renderer from masking a shared bug.
     pub fn reference_outlier(&self) -> bool {
-        !self.context.is_empty() && self.context.iter().all(|score| score.matches)
+        self.context.len() >= 2 && self.context.iter().all(|score| score.matches)
     }
 }
 
@@ -325,6 +326,9 @@ pub enum Status {
     /// Only text differs, in a document with non-embedded fonts that renderers substitute
     /// differently. Expected, so not a failure.
     FontSubstitution,
+    /// Differs from PDFium, but every context renderer (pdf.js and WebKit) agrees with
+    /// Safe-PDF. Expected, so not a failure.
+    ReferenceOutlier,
     /// PDFium could not render the page; nothing to compare against.
     NoReference,
     /// The PDF file is not available locally.
@@ -347,6 +351,7 @@ impl Status {
         match self {
             Self::Pass => "pass",
             Self::FontSubstitution => "font_substitution",
+            Self::ReferenceOutlier => "reference_outlier",
             Self::NoReference => "no_reference",
             Self::Unavailable => "unavailable",
             Self::Mismatch => "mismatch",
@@ -361,14 +366,22 @@ impl Status {
     pub fn is_failure(self) -> bool {
         !matches!(
             self,
-            Self::Pass | Self::FontSubstitution | Self::NoReference | Self::Unavailable
+            Self::Pass
+                | Self::FontSubstitution
+                | Self::ReferenceOutlier
+                | Self::NoReference
+                | Self::Unavailable
         )
     }
 
     /// Returns a severity rank; higher is worse.
     pub fn severity(self) -> u8 {
         match self {
-            Self::Pass | Self::FontSubstitution | Self::NoReference | Self::Unavailable => 0,
+            Self::Pass
+            | Self::FontSubstitution
+            | Self::ReferenceOutlier
+            | Self::NoReference
+            | Self::Unavailable => 0,
             Self::Mismatch => 1,
             Self::RenderError => 2,
             Self::ReadError => 3,
