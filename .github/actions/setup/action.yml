@@ -6,14 +6,17 @@ description: >
 
 inputs:
   safe-pdf-sha:
-    description: Safe-PDF commit to build the harness against.
-    required: true
+    description: Safe-PDF commit to check out into safe-pdf/ (empty skips checkout).
+    default: ""
   safe-pdf-repository:
     description: Safe-PDF repository as owner/name.
-    required: true
+    default: Velli20/safe-pdf
   cache-key:
     description: Name of the cargo cache, so jobs with different builds keep their own.
-    required: true
+    default: conformance
+  rust:
+    description: Install the Rust toolchain, Skia dev libraries, and restore the cargo cache.
+    default: "true"
   wasm:
     description: Also install the wasm32 target and wasm-bindgen-cli for the web renderer.
     default: "false"
@@ -55,6 +58,7 @@ runs:
         } >> "$GITHUB_OUTPUT"
 
     - name: Check out Safe-PDF
+      if: inputs.safe-pdf-sha != ''
       uses: actions/checkout@v4
       with:
         repository: ${{ inputs.safe-pdf-repository }}
@@ -63,6 +67,7 @@ runs:
         persist-credentials: false
 
     - name: Set up Rust toolchain
+      if: inputs.rust == 'true'
       uses: dtolnay/rust-toolchain@stable
       with:
         targets: ${{ inputs.wasm == 'true' && 'wasm32-unknown-unknown' || '' }}
@@ -70,11 +75,17 @@ runs:
     - name: Install system dependencies (Skia)
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends libfontconfig1-dev libfreetype6-dev
+        if [ "${{ inputs.rust }}" = "true" ]; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libfreetype6-dev
+        elif ! dpkg -s libfontconfig1 libfreetype6 >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1 libfreetype6
+        fi
 
     - name: Restore cargo cache
       id: cargo-cache
+      if: inputs.rust == 'true'
       uses: actions/cache/restore@v4
       with:
         path: ${{ steps.cache-paths.outputs.paths }}
@@ -84,7 +95,7 @@ runs:
 
     # Must match Safe-PDF's `wasm-bindgen` pin; `cargo xtask web-canvas` refuses other versions.
     - name: Install wasm-bindgen-cli
-      if: inputs.wasm == 'true'
+      if: inputs.rust == 'true' && inputs.wasm == 'true'
       shell: bash
       run: |
         version=$(grep -A2 '^name = "wasm-bindgen"$' safe-pdf/Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
@@ -97,11 +108,4 @@ runs:
     - name: Install prebuilt PDFium
       if: inputs.pdfium == 'true'
       shell: bash
-      run: |
-        dir="$RUNNER_TEMP/pdfium"
-        mkdir -p "$dir"
-        curl -sSfL -o "$dir/pdfium.tgz" \
-          "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/pdfium-linux-x64.tgz"
-        echo "${PDFIUM_SHA256}  $dir/pdfium.tgz" | sha256sum -c -
-        tar -xzf "$dir/pdfium.tgz" -C "$dir"
-        echo "PDFIUM_LIBRARY=$dir/lib/libpdfium.so" >> "$GITHUB_ENV"
+      run: .github/scripts/install-pdfium.sh "$RUNNER_TEMP/pdfium"

@@ -133,9 +133,10 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: .github/scripts/set-status.sh pending "Reading both corpora"
 
-  # Fetches each corpus at its pinned revision once and caches it for every job, including the
-  # macOS one. Builds the harness against the trusted commit, so the cache holds no pull
-  # request code.
+  # Fetches each corpus at its pinned revision once, collects PDFium's document-open outcomes
+  # (`reference-reads.json`) once per corpus/PDFium version, and caches both for every job,
+  # including the macOS one. Builds the harness against the trusted commit, so the cache
+  # holds no pull request code.
   corpus:
     name: Corpus (${{ matrix.corpus }})
     needs: target
@@ -154,7 +155,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/conformance/corpora/${{ matrix.corpus }}
-          key: conformance-corpus-${{ matrix.corpus }}-${{ hashFiles('harness/src/corpus.rs') }}
+          key: conformance-corpus-${{ matrix.corpus }}-${{ hashFiles('harness/src/corpus.rs') }}-${{ env.PDFIUM_SHA256 }}
           enableCrossOsArchive: true
           lookup-only: true
 
@@ -165,13 +166,17 @@ jobs:
           safe-pdf-repository: ${{ env.SAFE_PDF_REPOSITORY }}
           safe-pdf-sha: ${{ needs.target.outputs.trusted_sha }}
           cache-key: conformance
-          pdfium: "false"
+          pdfium: "true"
 
       # The pdf.js cache also keeps downloaded linked files, so their (often slow or dead)
       # hosts are only contacted on a miss.
       - name: Fetch corpus
         if: steps.corpus-cache.outputs.cache-hit != 'true'
         run: cargo conformance fetch --corpus ${{ matrix.corpus }} ${{ matrix.corpus == 'pdfjs' && '--links' || '' }}
+
+      - name: Collect PDFium reference reads
+        if: steps.corpus-cache.outputs.cache-hit != 'true'
+        run: cargo conformance reference-reads --corpus ${{ matrix.corpus }} --jobs 4
 
       - name: Save corpus
         if: always() && steps.corpus-cache.outputs.cache-hit != 'true'
@@ -181,9 +186,142 @@ jobs:
           key: ${{ steps.corpus-cache.outputs.cache-primary-key }}
           enableCrossOsArchive: true
 
+  # Compiles the harness binary (and on main, the web-canvas wasm package) once per run so
+  # downstream jobs do not repeat multi-GB Cargo restores or parallel Rust builds.
+  build:
+    name: Build harness
+    needs: target
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MODE: ${{ needs.target.outputs.mode }}
+      SAFE_SHA: ${{ needs.target.outputs.sha }}
+      BASE_SHA: ${{ needs.target.outputs.base_sha }}
+    outputs:
+      base_bin: ${{ steps.base-needed.outputs.needed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up the harness
+        id: setup
+        uses: ./.github/actions/setup
+        with:
+          safe-pdf-repository: ${{ env.SAFE_PDF_REPOSITORY }}
+          safe-pdf-sha: ${{ needs.target.outputs.sha }}
+          cache-key: conformance
+          wasm: ${{ needs.target.outputs.mode == 'main' }}
+          pdfium: "false"
+
+      - name: Check durable base reads
+        id: check-base-reads
+        if: env.MODE == 'pr'
+        run: |
+          for corpus in pdfium pdfjs; do
+            url="https://raw.githubusercontent.com/${{ github.repository }}/refs/heads/reads/reads/${{ env.BASE_SHA }}/${corpus}.json"
+            if curl -sfL -o /dev/null "$url"; then
+              echo "${corpus}=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "${corpus}=false" >> "$GITHUB_OUTPUT"
+            fi
+          done
+
+      - name: Check cached base reads (pdfium)
+        id: cache-base-pdfium
+        if: env.MODE == 'pr' && steps.check-base-reads.outputs.pdfium != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: target/conformance/read-baseline/pdfium.json
+          key: conformance-reads-pdfium-${{ env.BASE_SHA }}
+          lookup-only: true
+
+      - name: Check cached base reads (pdf.js)
+        id: cache-base-pdfjs
+        if: env.MODE == 'pr' && steps.check-base-reads.outputs.pdfjs != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: target/conformance/read-baseline/pdfjs.json
+          key: conformance-reads-pdfjs-${{ env.BASE_SHA }}
+          lookup-only: true
+
+      - name: Decide whether base binary is needed
+        id: base-needed
+        run: |
+          needed=false
+          if [ "${MODE:-}" = pr ]; then
+            if [ "${{ steps.check-base-reads.outputs.pdfium }}" != true ] && [ "${{ steps.cache-base-pdfium.outputs.cache-hit }}" != true ]; then
+              needed=true
+            fi
+            if [ "${{ steps.check-base-reads.outputs.pdfjs }}" != true ] && [ "${{ steps.cache-base-pdfjs.outputs.cache-hit }}" != true ]; then
+              needed=true
+            fi
+          fi
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+
+      # Snapshot the restored main cargo target before building HEAD, then build BASE_SHA once
+      # against the same safe-pdf/ path so unchanged crates stay cached.
+      - name: Build base harness
+        if: steps.base-needed.outputs.needed == 'true'
+        continue-on-error: true
+        run: |
+          if [ -d target/regression ]; then
+            mkdir -p target/base-build
+            cp -al target/regression target/base-build/regression
+          fi
+          head_dir="$RUNNER_TEMP/safe-pdf-head"
+          mv safe-pdf "$head_dir"
+          restore_head() {
+            rm -rf safe-pdf
+            if [ -d "$head_dir" ]; then
+              mv "$head_dir" safe-pdf
+            fi
+          }
+          trap restore_head EXIT
+          git clone --quiet --no-checkout --filter=blob:none "https://github.com/$SAFE_PDF_REPOSITORY" safe-pdf
+          git -C safe-pdf checkout --quiet "$BASE_SHA"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target/base-build" \
+            cargo build --package pdf-conformance --profile regression
+
+      - name: Upload base harness
+        if: steps.base-needed.outputs.needed == 'true' && hashFiles('target/base-build/regression/pdf-conformance') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-conformance-base
+          path: target/base-build/regression/pdf-conformance
+          retention-days: 1
+
+      - name: Build harness
+        run: cargo build --package pdf-conformance --profile regression
+
+      - name: Build web-canvas package
+        if: env.MODE == 'main'
+        run: (cd safe-pdf && cargo xtask web-canvas --profile release)
+
+      - name: Save cargo cache
+        if: always() && env.MODE == 'main' && steps.setup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.setup.outputs.cache-paths }}
+          key: ${{ steps.setup.outputs.cache-primary-key }}
+
+      - name: Upload harness
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-conformance
+          path: target/regression/pdf-conformance
+          retention-days: 1
+
+      - name: Upload web-canvas package
+        if: env.MODE == 'main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-canvas-pkg
+          path: safe-pdf/examples/web-canvas/pkg
+          retention-days: 1
+
   reads:
     name: Reads (${{ matrix.corpus }})
-    needs: [ target, corpus ]
+    needs: [ target, build, corpus ]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -198,19 +336,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up the harness
-        id: setup
+      - name: Set up runtime dependencies
         uses: ./.github/actions/setup
         with:
           safe-pdf-repository: ${{ env.SAFE_PDF_REPOSITORY }}
           safe-pdf-sha: ${{ needs.target.outputs.sha }}
-          cache-key: conformance
+          rust: "false"
+          pdfium: "false"
+
+      - name: Download harness
+        uses: actions/download-artifact@v4
+        with:
+          name: pdf-conformance
+          path: target/regression
 
       - name: Restore corpus
         uses: actions/cache/restore@v4
         with:
           path: target/conformance/corpora/${{ matrix.corpus }}
-          key: conformance-corpus-${{ matrix.corpus }}-${{ hashFiles('harness/src/corpus.rs') }}
+          key: conformance-corpus-${{ matrix.corpus }}-${{ hashFiles('harness/src/corpus.rs') }}-${{ env.PDFIUM_SHA256 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
 
@@ -235,25 +379,15 @@ jobs:
           path: target/conformance/read-baseline/${{ matrix.corpus }}.json
           key: conformance-reads-${{ matrix.corpus }}-${{ env.BASE_SHA }}
 
-      # Snapshot the restored main cargo target before the head build updates it, so any
-      # base-commit fallback reuses compiled third-party dependencies instead of building cold.
-      - name: Preserve cargo target for base build
-        if: env.MODE == 'pr' && steps.fetch-base-reads.outputs.hit != 'true' && steps.base-reads.outputs.cache-hit != 'true'
-        run: |
-          if [ -d target/regression ]; then
-            mkdir -p target/base-build
-            cp -al target/regression target/base-build/regression
-          fi
-
       - name: Read corpus
-        run: cargo conformance run --corpus ${{ matrix.corpus }} --reference pdfium --read-only --jobs 4
-
-      - name: Save cargo cache
-        if: env.MODE == 'main' && steps.setup.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ steps.setup.outputs.cache-paths }}
-          key: ${{ steps.setup.outputs.cache-primary-key }}
+        run: |
+          chmod +x target/regression/pdf-conformance
+          ./target/regression/pdf-conformance run \
+            --corpus ${{ matrix.corpus }} \
+            --reference pdfium \
+            --reference-reads "target/conformance/corpora/${{ matrix.corpus }}/reference-reads.json" \
+            --read-only \
+            --jobs 4
 
       - name: Job summary
         if: always()
@@ -282,26 +416,36 @@ jobs:
           path: target/conformance/read-baseline/${{ matrix.corpus }}.json
           key: conformance-reads-${{ matrix.corpus }}-${{ env.SAFE_SHA }}
 
-      # No main run has published or cached the base commit's reads yet, so read the corpus at
-      # the base commit here using the pre-warmed target directory. The result is not cached:
-      # this job also ran pull request code.
+      - name: Download base harness
+        if: env.MODE == 'pr' && steps.fetch-base-reads.outputs.hit != 'true' && steps.base-reads.outputs.cache-hit != 'true' && needs.build.outputs.base_bin == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: pdf-conformance-base
+          path: target/base-bin
+
+      # No main run has published or cached the base commit's reads yet, so run the prebuilt
+      # base harness here. The result is not cached: this job also ran pull request code.
       - name: Read corpus at the base commit
-        if: env.MODE == 'pr' && steps.fetch-base-reads.outputs.hit != 'true' && steps.base-reads.outputs.cache-hit != 'true'
+        if: env.MODE == 'pr' && steps.fetch-base-reads.outputs.hit != 'true' && steps.base-reads.outputs.cache-hit != 'true' && needs.build.outputs.base_bin == 'true'
         continue-on-error: true
         run: |
-          base="$RUNNER_TEMP/base"
-          git worktree add --detach "$base" HEAD
-          git clone --quiet --no-checkout --filter=blob:none "https://github.com/$SAFE_PDF_REPOSITORY" "$base/safe-pdf"
-          git -C "$base/safe-pdf" checkout --quiet "$BASE_SHA"
-          cd "$base"
-          # Its own target directory: Safe-PDF crates hash the same at both commits, so sharing
-          # the head's would overwrite its artifacts.
-          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target/base-build"
-          cargo conformance run --corpus ${{ matrix.corpus }} --reference pdfium --read-only --jobs 4 \
-            --root "$GITHUB_WORKSPACE/target/conformance/corpora/${{ matrix.corpus }}"
-          mkdir -p "$GITHUB_WORKSPACE/target/conformance/read-baseline"
+          [ -f target/base-bin/pdf-conformance ] || exit 0
+          chmod +x target/base-bin/pdf-conformance
+          cp "target/conformance/${{ matrix.corpus }}/reads.json" "$RUNNER_TEMP/head-reads.json"
+          rm -rf safe-pdf
+          git clone --quiet --no-checkout --filter=blob:none "https://github.com/$SAFE_PDF_REPOSITORY" safe-pdf
+          git -C safe-pdf checkout --quiet "$BASE_SHA"
+          ./target/base-bin/pdf-conformance run \
+            --corpus ${{ matrix.corpus }} \
+            --reference pdfium \
+            --reference-reads "target/conformance/corpora/${{ matrix.corpus }}/reference-reads.json" \
+            --read-only \
+            --jobs 4
+          mkdir -p target/conformance/read-baseline
           cp "target/conformance/${{ matrix.corpus }}/reads.json" \
-            "$GITHUB_WORKSPACE/target/conformance/read-baseline/${{ matrix.corpus }}.json"
+            "target/conformance/read-baseline/${{ matrix.corpus }}.json"
+          mv "$RUNNER_TEMP/head-reads.json" "target/conformance/${{ matrix.corpus }}/reads.json"
 
       - name: Compare reads with the base commit
         if: env.MODE == 'pr'
@@ -311,7 +455,7 @@ jobs:
             echo "No reads of the base commit to compare with." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          cargo conformance read-diff --corpus ${{ matrix.corpus }} --base "$base"
+          ./target/regression/pdf-conformance read-diff --corpus ${{ matrix.corpus }} --base "$base"
           cat "target/conformance/${{ matrix.corpus }}/read-diff.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload read diff
@@ -398,8 +542,8 @@ jobs:
           fi
 
   # Renders the first pages of both corpora with PDFKit on macOS, once without and once with
-  # annotations, matching the two renderers' references. Each report finds its renders under
-  # webkit/<report>/.
+  # annotations, matching the two renderers' references. Cached by corpus revision and
+  # render.swift so Safe-PDF commits do not wait on macOS rendering.
   pdfkit:
     name: WebKit renders
     needs: [ target, corpus ]
@@ -410,32 +554,50 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Restore WebKit renders
+        id: webkit-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: webkit
+          key: webkit-${{ runner.os }}-${{ hashFiles('harness/src/corpus.rs', 'pdfkit/render.swift') }}
+
       - name: Restore PDFium corpus
+        if: steps.webkit-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: target/conformance/corpora/pdfium
-          key: conformance-corpus-pdfium-${{ hashFiles('harness/src/corpus.rs') }}
+          key: conformance-corpus-pdfium-${{ hashFiles('harness/src/corpus.rs') }}-${{ env.PDFIUM_SHA256 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
 
       - name: Restore pdf.js corpus
+        if: steps.webkit-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: target/conformance/corpora/pdfjs
-          key: conformance-corpus-pdfjs-${{ hashFiles('harness/src/corpus.rs') }}
+          key: conformance-corpus-pdfjs-${{ hashFiles('harness/src/corpus.rs') }}-${{ env.PDFIUM_SHA256 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
 
       - name: Build the PDFKit renderer
+        if: steps.webkit-cache.outputs.cache-hit != 'true'
         run: swiftc -O -o "$RUNNER_TEMP/pdfkit-render" pdfkit/render.swift
 
       - name: Render
+        if: steps.webkit-cache.outputs.cache-hit != 'true'
         run: |
           for corpus in pdfium pdfjs; do
             root="target/conformance/corpora/$corpus"
             "$RUNNER_TEMP/pdfkit-render" --corpus "$root" --out "webkit/$corpus"
             "$RUNNER_TEMP/pdfkit-render" --corpus "$root" --out "webkit/$corpus-web" --annotations
           done
+
+      - name: Save WebKit renders
+        if: steps.webkit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: webkit
+          key: ${{ steps.webkit-cache.outputs.cache-primary-key }}
 
       - name: Upload renders
         uses: actions/upload-artifact@v4
@@ -447,8 +609,8 @@ jobs:
 
   conformance:
     name: Conformance (${{ matrix.corpus }}, ${{ matrix.renderer }})
-    needs: [ target, corpus, pdfkit ]
-    if: always() && needs.target.outputs.mode == 'main' && needs.corpus.result == 'success'
+    needs: [ target, build, corpus, pdfkit ]
+    if: always() && needs.target.outputs.mode == 'main' && needs.build.result == 'success' && needs.corpus.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
@@ -465,20 +627,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up the harness
-        id: setup
+      - name: Set up runtime dependencies
         uses: ./.github/actions/setup
         with:
-          safe-pdf-repository: ${{ env.SAFE_PDF_REPOSITORY }}
-          safe-pdf-sha: ${{ needs.target.outputs.sha }}
-          cache-key: conformance-${{ matrix.renderer }}
-          wasm: ${{ matrix.renderer == 'web' }}
+          rust: "false"
+          pdfium: "true"
+
+      - name: Download harness
+        uses: actions/download-artifact@v4
+        with:
+          name: pdf-conformance
+          path: target/regression
+
+      - name: Download web-canvas package
+        if: matrix.renderer == 'web'
+        uses: actions/download-artifact@v4
+        with:
+          name: web-canvas-pkg
+          path: ${{ runner.temp }}/web-pkg
 
       - name: Restore corpus
         uses: actions/cache/restore@v4
         with:
           path: target/conformance/corpora/${{ matrix.corpus }}
-          key: conformance-corpus-${{ matrix.corpus }}-${{ hashFiles('harness/src/corpus.rs') }}
+          key: conformance-corpus-${{ matrix.corpus }}-${{ hashFiles('harness/src/corpus.rs') }}-${{ env.PDFIUM_SHA256 }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
 
@@ -497,28 +669,32 @@ jobs:
         id: run
         env:
           WEBKIT: ${{ runner.temp }}/webkit/${{ env.REPORT }}
+          WEB_PKG: ${{ runner.temp }}/web-pkg
         run: |
+          chmod +x target/regression/pdf-conformance
           webkit=()
           if [ -d "$WEBKIT" ]; then
             webkit=(--webkit-images "$WEBKIT")
           else
             echo "::warning ::No WebKit renders in this run; failing pages are shown without them."
           fi
+          web_pkg=()
+          if [ "${{ matrix.renderer }}" = web ]; then
+            web_pkg=(--web-pkg "$WEB_PKG")
+          fi
           set +e
-          cargo conformance run --corpus ${{ matrix.corpus }} --renderer ${{ matrix.renderer }} --reference pdfium --jobs 4 "${webkit[@]}"
+          ./target/regression/pdf-conformance run \
+            --corpus ${{ matrix.corpus }} \
+            --renderer ${{ matrix.renderer }} \
+            --reference pdfium \
+            --jobs 4 \
+            "${webkit[@]}" \
+            "${web_pkg[@]}"
           status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
           if [ "$status" != 0 ]; then
             echo "::warning ::Conformance regressions against harness/baselines/${REPORT}.json; see the job summary and the conformance-${REPORT} artifact."
           fi
-
-      # Both corpora build the same harness; only one leg saves the cache they share.
-      - name: Save cargo cache
-        if: always() && matrix.corpus == 'pdfium' && steps.setup.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ steps.setup.outputs.cache-paths }}
-          key: ${{ steps.setup.outputs.cache-primary-key }}
 
       - name: Job summary
         if: always()
@@ -535,7 +711,7 @@ jobs:
 
       - name: Record baseline
         if: github.event_name == 'workflow_dispatch' && inputs.accept
-        run: cargo conformance accept --corpus ${{ matrix.corpus }} --renderer ${{ matrix.renderer }}
+        run: ./target/regression/pdf-conformance accept --corpus ${{ matrix.corpus }} --renderer ${{ matrix.renderer }}
 
       - name: Upload baseline
         if: github.event_name == 'workflow_dispatch' && inputs.accept
@@ -556,25 +732,38 @@ jobs:
   # closes them.
   issues:
     name: File Safe-PDF issues
-    needs: [ target, conformance, reads ]
-    if: always() && needs.target.outputs.mode == 'main'
+    needs: [ target, build, conformance, reads ]
+    if: always() && needs.target.outputs.mode == 'main' && needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up the harness
+      - name: Set up runtime dependencies
         uses: ./.github/actions/setup
         with:
           safe-pdf-repository: ${{ env.SAFE_PDF_REPOSITORY }}
           safe-pdf-sha: ${{ needs.target.outputs.sha }}
-          cache-key: conformance
+          rust: "false"
           pdfium: "false"
 
-      - name: Download reports
+      - name: Download harness
         uses: actions/download-artifact@v4
         with:
+          name: pdf-conformance
+          path: target/regression
+
+      - name: Download conformance reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: conformance-*
+          path: reports
+
+      - name: Download read reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: reads-*
           path: reports
 
       - name: Create App token
@@ -591,6 +780,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           CONFORMANCE_ISSUES_REPO: ${{ env.SAFE_PDF_REPOSITORY }}
         run: |
+          chmod +x target/regression/pdf-conformance
           args=()
           for report in conformance-pdfium conformance-pdfjs conformance-pdfium-web conformance-pdfjs-web; do
             corpus=${report#*-}
@@ -610,13 +800,13 @@ jobs:
             echo "::warning ::No reports to file issues from."
             exit 0
           fi
-          cargo conformance issues "${args[@]}" --max-new 15
+          ./target/regression/pdf-conformance issues "${args[@]}" --max-new 15
 
   # Each Safe-PDF dependency change saves new cargo caches next to the old ones. Keeps the
   # newest of each; runs nothing from Safe-PDF, so only this job may delete caches.
   prune-caches:
     name: Prune old cargo caches
-    needs: [ target, reads, conformance ]
+    needs: [ target, build ]
     if: always() && needs.target.outputs.mode == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -629,7 +819,7 @@ jobs:
       - name: Prune
         env:
           GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/prune-cargo-cache.sh Linux-conformance- Linux-conformance-skia- Linux-conformance-web-
+        run: .github/scripts/prune-cargo-cache.sh Linux-conformance-
 
   publish:
     name: Publish reports to GitHub Pages
@@ -651,9 +841,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download reports
+      - name: Download conformance reports
         uses: actions/download-artifact@v4
         with:
+          pattern: conformance-*
+          path: reports
+
+      - name: Download read reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: reads-*
           path: reports
 
       - name: Stage reports

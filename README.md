@@ -112,8 +112,9 @@ cargo conformance render <pdf> --renderer web            # one page
   `--chrome <path>` / `CHROME_PATH`), the `wasm32-unknown-unknown` target and
   `wasm-bindgen-cli 0.2.100`. Nothing is downloaded. Set `CONFORMANCE_CHROME_NO_SANDBOX=1`
   where Chrome's sandbox cannot start, such as CI containers.
-- **How it runs.** The run builds Safe-PDF's `examples/web-canvas` with
-  `cargo xtask web-canvas --profile release`, serves it with a harness page on a loopback
+- **How it runs.** By default, the run builds Safe-PDF's `examples/web-canvas` with
+  `cargo xtask web-canvas --profile release` (or serves a prebuilt directory passed with
+  `--web-pkg` / `CONFORMANCE_WEB_PKG`), serves it with a harness page on a loopback
   port, and starts one headless Chrome. Each page worker opens its own tab, renders the page
   fitted to the reference size (one CSS pixel per reference pixel), and screenshots it over the
   DevTools protocol. The worker's time limit covers the tab; a killed worker's tab is closed, and
@@ -174,6 +175,8 @@ a pixel still count.
 cargo conformance run --corpus pdfjs --filter issue1       # or --case <id> [--page N]; --case repeats
 cargo conformance show --corpus pdfjs <case-id>            # print a case summary
 cargo conformance run --corpus pdfjs --read-only           # only open documents and count pages
+cargo conformance reference-reads --corpus pdfjs              # cache PDFium page counts once
+cargo conformance run --corpus pdfjs --read-only --reference-reads target/conformance/corpora/pdfjs/reference-reads.json
 cargo conformance read-diff --corpus pdfjs --base <reads.json>  # compare reads with an earlier run
 cargo conformance accept --corpus pdfjs                    # record the last run as the baseline
 cargo conformance repro <issue key or case id>             # rerun an issue's cases, no setup needed
@@ -314,14 +317,20 @@ PDFs that have no goldens.
   (`safe-pdf-main`: sha). Pushes to this repository, a nightly schedule and manual runs (with a
   Safe-PDF ref) check Safe-PDF's `main` the same way. The `target` job resolves the commit, and
   every job checks Safe-PDF out into `safe-pdf/` at it.
-- **Corpora:** the `corpus` job fetches each corpus once at its pinned revision and caches it
-  for every job, the macOS one included.
-- **Reads (every run):** the `reads` job runs both corpora with `--read-only`: every document is
-  opened with Safe-PDF and PDFium and their page counts are compared, but no page is rendered.
-  Each run uploads the report as the `reads-<corpus>` artifact. Runs on `main` commits cache
-  `reads.json` under the Safe-PDF commit.
-- **Pull requests:** the reads are compared with the base commit's, from that cache or, when
-  the base commit has none yet, by reading the corpus at the base commit in the same job.
+- **Corpora:** the `corpus` job fetches each corpus once at its pinned revision, collects
+  PDFium's document-open outcomes into `reference-reads.json`, and caches both for every job,
+  the macOS one included.
+- **Build:** the `build` job compiles the harness once (and on `main`, `web-canvas` once) and
+  passes the binaries to `reads`, `conformance` and `issues` as workflow artifacts.
+- **Reads (every run):** the `reads` job runs both corpora with `--read-only` and
+  `--reference-reads`, opening every document with Safe-PDF and comparing page counts with the
+  cached PDFium outcomes without re-running PDFium. Each run uploads the report as the
+  `reads-<corpus>` artifact. Runs on `main` commits publish `reads.json` to the `reads` branch
+  (via `save-reads`) and also cache it under the Safe-PDF commit.
+- **Pull requests:** the reads are compared with the base commit's, fetched from the `reads`
+  branch (or Actions cache). Only when the base commit has no baseline yet does `build` also
+  compile a pre-warmed base binary so `reads` can generate the base commit's reads without a
+  cold dependency rebuild.
   `cargo conformance read-diff --corpus <corpus> --base <reads.json>` writes `read-diff.md` and
   `read-diff.json`. A document regresses when Safe-PDF no longer opens it, crashes or times out
   on it, or newly counts a different number of pages than PDFium; the reverse is an
@@ -330,11 +339,12 @@ PDFs that have no goldens.
   `conformance/reads` commit status shows the run on the pull request. Pull requests are never
   failed.
 - **Rendering (`main` commits):** the `pdfkit` job renders the first pages of both corpora with
-  PDFKit on macOS. The `conformance` job then renders both corpora with the Skia and web
-  renderers, compares every page with PDFium and draws failing pages with pdf.js and the PDFKit
-  renders. PDFKit only draws the first 10 pages and opens no password-protected document, so
-  pdf.js cases past page 10 or with a password show no WebKit render. Reports are uploaded as
-  `conformance-<report>` artifacts with a job summary.
+  PDFKit on macOS and caches the renders by corpus revision and `pdfkit/render.swift`. The
+  `conformance` job then renders both corpora with the Skia and web renderers, compares every
+  page with PDFium and draws failing pages with pdf.js and the PDFKit renders. PDFKit only
+  draws the first 10 pages and opens no password-protected document, so pdf.js cases past page
+  10 or with a password show no WebKit render. Reports are uploaded as `conformance-<report>`
+  artifacts with a job summary.
 - **Issues (`main` commits):** `cargo conformance issues --corpus pdfium --corpus pdfjs
   --corpus pdfium-web --corpus pdfjs-web` files, updates and closes issues in Safe-PDF
   (`--repo`, or `CONFORMANCE_ISSUES_REPO`). When the pdf.js corpus was not rendered, its
