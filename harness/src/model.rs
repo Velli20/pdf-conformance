@@ -57,6 +57,10 @@ pub struct Inventory {
     pub features: Vec<(String, usize)>,
     /// Names of fonts without embedded font programs.
     pub non_embedded_fonts: Vec<String>,
+    /// Names of non-embedded `Type0` fonts using `Identity-H` or `Identity-V` encoding, where
+    /// substitute fonts have different glyph IDs and PDFium often renders garbled glyphs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_embedded_identity_cid_fonts: Vec<String>,
     /// Crates associated with the features found.
     pub likely_crates: Vec<String>,
 }
@@ -236,12 +240,55 @@ pub struct ContextScore {
     /// Fraction of pixels differing from Safe-PDF's render, when the context renderer drew
     /// the page.
     pub mismatch: Option<f64>,
+    /// Fraction of pixels differing between this context renderer and the reference render,
+    /// when both drew the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_mismatch: Option<f64>,
     /// True when the mismatch is within the run's tolerance.
     pub matches: bool,
     /// Why the context renderer has no image of the page.
     pub error: Option<String>,
     /// The context render written to the case directory, relative to it.
     pub file: Option<String>,
+}
+
+/// Why a page differing from the reference is classified as [`Status::ReferenceOutlier`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlierReason {
+    /// Both context renderers (pdf.js and WebKit) agree with Safe-PDF within tolerance.
+    ContextConsensus,
+    /// The reference extracted gibberish text while Safe-PDF extracted clean text.
+    ReferenceGibberishText,
+    /// The reference misrendered a non-embedded `Identity-H`/`Identity-V` CIDFont while
+    /// Safe-PDF and a context renderer closely agree on clean text.
+    IdentityCidFallback,
+}
+
+impl OutlierReason {
+    /// Returns a short human-readable label for badges and summaries.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ContextConsensus => "pdf.js and WebKit agree with Safe-PDF",
+            Self::ReferenceGibberishText => "PDFium extracted gibberish text",
+            Self::IdentityCidFallback => "PDFium misrendered non-embedded Identity CIDFont",
+        }
+    }
+
+    /// Returns a sentence explaining why the page is counted as an expected outlier.
+    pub fn explanation(self) -> &'static str {
+        match self {
+            Self::ContextConsensus => {
+                "Differs from PDFium, but both pdf.js and WebKit agree with Safe-PDF here. Expected, not a failure."
+            }
+            Self::ReferenceGibberishText => {
+                "PDFium extracted gibberish text in the differing regions while Safe-PDF rendered clean text. Expected, not a failure."
+            }
+            Self::IdentityCidFallback => {
+                "PDFium misrendered a non-embedded Identity-H/V CIDFont while Safe-PDF and a context renderer agree on clean text. Expected, not a failure."
+            }
+        }
+    }
 }
 
 /// Cost of rendering one page with Safe-PDF, reported by the worker as each step finishes.
@@ -410,6 +457,9 @@ pub struct PageResult {
     pub process: ProcessEvidence,
     /// Failure cluster key.
     pub signature: Option<String>,
+    /// Why a page was classified as [`Status::ReferenceOutlier`], when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlier_reason: Option<OutlierReason>,
 }
 
 /// Everything known about one case after a run.

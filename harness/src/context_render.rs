@@ -36,7 +36,8 @@ pub struct ContextSources<'a> {
     pub annotations: bool,
 }
 
-/// One page to draw with the context renderers and the Safe-PDF image to score them against.
+/// One page to draw with the context renderers and the Safe-PDF and reference images to score
+/// them against.
 pub struct ContextPage<'a> {
     /// The PDF file's bytes.
     pub bytes: &'a [u8],
@@ -44,6 +45,8 @@ pub struct ContextPage<'a> {
     pub password: Option<&'a str>,
     /// Zero-based page index.
     pub page: usize,
+    /// Reference (PDFium) render, used to measure how far each context render differs from it.
+    pub reference: &'a RgbaImage,
     /// Safe-PDF's render, whose size every context render is drawn at.
     pub safe: &'a RgbaImage,
     /// Pixel boxes of Safe-PDF's glyphs, where rasterization differences are tolerated.
@@ -68,14 +71,17 @@ impl ContextSources<'_> {
     pub fn score(&self, page: &ContextPage<'_>) -> Vec<(ContextScore, Option<RgbaImage>)> {
         self.renderers()
             .map(|renderer| {
-                let drawn = self
-                    .draw(renderer, page)
-                    .and_then(|image| Ok((page.mismatch(&image)?, image)));
+                let drawn = self.draw(renderer, page).and_then(|image| {
+                    let mismatch = page.mismatch_against(page.safe, &image)?;
+                    let reference_mismatch = page.mismatch_against(page.reference, &image).ok();
+                    Ok((mismatch, reference_mismatch, image))
+                });
                 match drawn {
-                    Ok((mismatch, image)) => (
+                    Ok((mismatch, reference_mismatch, image)) => (
                         ContextScore {
                             renderer,
                             mismatch: Some(mismatch),
+                            reference_mismatch,
                             matches: mismatch <= page.tolerance,
                             error: None,
                             file: None,
@@ -86,6 +92,7 @@ impl ContextSources<'_> {
                         ContextScore {
                             renderer,
                             mismatch: None,
+                            reference_mismatch: None,
                             matches: false,
                             error: Some(format!("{error:#}")),
                             file: None,
@@ -139,12 +146,12 @@ impl ContextSources<'_> {
 }
 
 impl ContextPage<'_> {
-    /// Returns the fraction of pixels in which `image` differs from Safe-PDF's render.
-    fn mismatch(&self, image: &RgbaImage) -> Result<f64> {
+    /// Returns the fraction of pixels in which `image` differs from `base`.
+    fn mismatch_against(&self, base: &RgbaImage, image: &RgbaImage) -> Result<f64> {
         eprintln!("{STAGE_MARKER}context-compare");
-        let mut comparison = compare::compare(image, self.safe, &[])?;
+        let mut comparison = compare::compare(image, base, &[])?;
         if comparison.metrics.mismatch > self.tolerance {
-            comparison.tolerate_glyph_rasterization(image, self.safe, self.glyphs);
+            comparison.tolerate_glyph_rasterization(image, base, self.glyphs);
         }
         Ok(comparison.metrics.mismatch)
     }

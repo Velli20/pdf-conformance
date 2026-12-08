@@ -55,9 +55,22 @@ against it are also drawn by context renderers, and Safe-PDF's image is scored a
 
 Both draw annotations and form fields only for the web renderer's report, as PDFium does. A
 context renderer *agrees* with Safe-PDF when their images differ within the run's tolerance. A
-page on which **both** pdf.js and WebKit render and agree with Safe-PDF is reported as
-`reference_outlier`: it is counted as expected (not filed as an issue), while still keeping its
-images and `summary.md` so the viewer's *Reference outlier* filter and `TRIAGE.md` list it.
+page is reported as `reference_outlier` (counted as expected, not filed as an issue, while still
+keeping its images and `summary.md` so the viewer's *Reference outlier* filter and `TRIAGE.md`
+list it) when any of these holds:
+
+- **Context consensus:** both pdf.js and WebKit render and agree with Safe-PDF within tolerance.
+- **Reference gibberish text:** every differing region is page-content text where PDFium
+  extracted gibberish (control characters, replacement characters, private-use code points, raw
+  CIDs in IPA/phonetic blocks, or symbol noise) while Safe-PDF extracted clean readable text,
+  corroborated by at least one context renderer (or on strong gibberish alone when no context
+  renderer ran; never when a context renderer ran and disagreed).
+- **Non-embedded Identity CIDFont fallback:** the document uses a non-embedded `Type0` font with
+  `Identity-H` or `Identity-V` encoding (where PDFium maps raw CIDs into a substitute font's
+  glyph IDs and renders garbled or blank text even with `/ToUnicode`), every differing region is
+  clean page-content text in Safe-PDF, and at least one context renderer closely matches Safe-PDF
+  while strongly disagreeing with PDFium.
+
 Context images are written only for pages exceeding the tolerance against the reference
 (`pN-pdfjs.png`, `pN-webkit.png`); `repro` and `verify` never use them.
 
@@ -263,9 +276,11 @@ cluster, filed as one issue.
   They are still filed, as `low-priority` issues grouped by region class
   (`font_substitution: <class> / text (non-embedded font)`), because the face Safe-PDF picks
   can be wrong.
-- **`reference_outlier`**: the page differs from PDFium, while both pdf.js and WebKit agree with
-  Safe-PDF within the tolerance. Counted as expected and not filed as an issue, while keeping
-  its images and `summary.md` for inspection in `index.html`.
+- **`reference_outlier`**: the page differs from PDFium, but PDFium is the outlier — either
+  because both pdf.js and WebKit agree with Safe-PDF, because PDFium extracted gibberish text
+  while Safe-PDF rendered clean text, or because PDFium misrendered a non-embedded `Identity-H`/`Identity-V`
+  CIDFont while Safe-PDF and a context renderer agree. Counted as expected and not filed as an
+  issue, while keeping its images and `summary.md` for inspection in `index.html`.
 
 ## Output
 

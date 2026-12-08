@@ -3,8 +3,8 @@
 use crate::{
     baseline::Baseline,
     corpus::{self, CorpusKind, Renderer, Target},
-    model::{Case, CaseResult, PageOutput, PageResult, ReadOutput, Status},
-    process, read_diff, report_case, report_index, signature,
+    model::{Case, CaseResult, OutlierReason, PageOutput, PageResult, ReadOutput, Status},
+    process, read_diff, report_case, report_index, signature, text_quality,
     web_render::{Sites, WebHost},
     worker,
 };
@@ -29,6 +29,7 @@ struct CaseRun {
     /// Pages to render; empty when the read already decided the case.
     pages: Vec<usize>,
     non_embedded_fonts: bool,
+    non_embedded_identity_cid_fonts: bool,
 }
 
 /// Runs `work` over `items` on `jobs` threads, each taking the next item when it is free.
@@ -327,6 +328,7 @@ fn read_case(options: &RunOptions, out: &Path, case: &Case) -> Result<CaseRun> {
         case_out,
         pages: Vec::new(),
         non_embedded_fonts: false,
+        non_embedded_identity_cid_fonts: false,
     };
     let result = &mut run.result;
     let Ok(bytes) = fs::read(&case.path) else {
@@ -370,6 +372,8 @@ fn read_case(options: &RunOptions, out: &Path, case: &Case) -> Result<CaseRun> {
     }
     run.pages = selected_pages(options, case, &read);
     run.non_embedded_fonts = !read.inventory.non_embedded_fonts.is_empty();
+    run.non_embedded_identity_cid_fonts =
+        !read.inventory.non_embedded_identity_cid_fonts.is_empty();
     run.result.read = Some(read);
     Ok(run)
 }
@@ -502,58 +506,97 @@ fn run_page(
     {
         web.close_tab(&process.stderr);
     }
-    let (status, signature) = match &output {
+    let verdict = match &output {
         None => {
             let status = if process.timed_out {
                 Status::Timeout
             } else {
                 Status::Crash
             };
-            (status, Some(signature::process(status, &process)))
+            PageVerdict {
+                status,
+                signature: Some(signature::process(status, &process)),
+                outlier_reason: None,
+            }
         }
-        Some(output) => page_verdict(output, options.tolerance, run.non_embedded_fonts),
+        Some(output) => page_verdict(
+            output,
+            options.tolerance,
+            run.non_embedded_fonts,
+            run.non_embedded_identity_cid_fonts,
+        ),
     };
-    let signature = signature.map(|signature| options.tag(signature));
+    let signature = verdict.signature.map(|signature| options.tag(signature));
     Ok(PageResult {
-        status,
+        status: verdict.status,
         page,
         output,
         process,
         signature,
+        outlier_reason: verdict.outlier_reason,
     })
 }
 
-/// Returns the page status with its signature.
+/// Derived outcome of one page after comparing Safe-PDF with the reference and context
+/// renderers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageVerdict {
+    /// Page status.
+    pub status: Status,
+    /// Failure cluster signature, when the page is filed.
+    pub signature: Option<String>,
+    /// Why a page was classified as [`Status::ReferenceOutlier`], when applicable.
+    pub outlier_reason: Option<OutlierReason>,
+}
+
+/// Returns the page status with its signature and optional outlier reason.
 pub fn page_verdict(
     output: &PageOutput,
     tolerance: f64,
     non_embedded_fonts: bool,
-) -> (Status, Option<String>) {
+    non_embedded_identity_cid_fonts: bool,
+) -> PageVerdict {
     if let Some(error) = &output.safe_error {
-        return (
-            Status::RenderError,
-            Some(signature::error(Status::RenderError, error)),
-        );
+        return PageVerdict {
+            status: Status::RenderError,
+            signature: Some(signature::error(Status::RenderError, error)),
+            outlier_reason: None,
+        };
     }
-    match &output.metrics {
-        None => (Status::NoReference, None),
-        Some(metrics)
-            if metrics.mismatch > tolerance
-                && signature::is_font_substitution(output, non_embedded_fonts) =>
-        {
-            (
-                Status::FontSubstitution,
-                Some(signature::font_substitution(output)),
-            )
-        }
-        Some(metrics) if metrics.mismatch > tolerance && output.reference_outlier() => {
-            (Status::ReferenceOutlier, None)
-        }
-        Some(metrics) if metrics.mismatch > tolerance => (
-            Status::Mismatch,
-            Some(signature::mismatch(output, non_embedded_fonts)),
-        ),
-        Some(_) => (Status::Pass, None),
+    let Some(metrics) = &output.metrics else {
+        return PageVerdict {
+            status: Status::NoReference,
+            signature: None,
+            outlier_reason: None,
+        };
+    };
+    if metrics.mismatch <= tolerance {
+        return PageVerdict {
+            status: Status::Pass,
+            signature: None,
+            outlier_reason: None,
+        };
+    }
+    if let Some(reason) =
+        text_quality::outlier_reason(output, tolerance, non_embedded_identity_cid_fonts)
+    {
+        return PageVerdict {
+            status: Status::ReferenceOutlier,
+            signature: None,
+            outlier_reason: Some(reason),
+        };
+    }
+    if signature::is_font_substitution(output, non_embedded_fonts) {
+        return PageVerdict {
+            status: Status::FontSubstitution,
+            signature: Some(signature::font_substitution(output)),
+            outlier_reason: None,
+        };
+    }
+    PageVerdict {
+        status: Status::Mismatch,
+        signature: Some(signature::mismatch(output, non_embedded_fonts)),
+        outlier_reason: None,
     }
 }
 
@@ -608,12 +651,13 @@ pub fn add_pdfium(command: &mut std::process::Command, library: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ContextRenderer, ContextScore, Metrics};
+    use crate::model::{ContextRenderer, ContextScore, Metrics, Region, RegionClass};
 
     fn score(renderer: ContextRenderer, matches: bool) -> ContextScore {
         ContextScore {
             renderer,
             mismatch: Some(if matches { 0.0005 } else { 0.05 }),
+            reference_mismatch: None,
             matches,
             error: None,
             file: None,
@@ -640,20 +684,70 @@ mod tests {
             score(ContextRenderer::Webkit, true),
         ]);
         assert_eq!(
-            page_verdict(&both_agree, 0.002, false),
-            (Status::ReferenceOutlier, None)
+            page_verdict(&both_agree, 0.002, false, false),
+            PageVerdict {
+                status: Status::ReferenceOutlier,
+                signature: None,
+                outlier_reason: Some(OutlierReason::ContextConsensus),
+            }
         );
 
         let only_one = mismatch_output(vec![score(ContextRenderer::Pdfjs, true)]);
-        assert_eq!(page_verdict(&only_one, 0.002, false).0, Status::Mismatch);
+        assert_eq!(
+            page_verdict(&only_one, 0.002, false, false).status,
+            Status::Mismatch
+        );
 
         let one_disagrees = mismatch_output(vec![
             score(ContextRenderer::Pdfjs, true),
             score(ContextRenderer::Webkit, false),
         ]);
         assert_eq!(
-            page_verdict(&one_disagrees, 0.002, false).0,
+            page_verdict(&one_disagrees, 0.002, false, false).status,
             Status::Mismatch
+        );
+    }
+
+    #[test]
+    fn reference_outlier_takes_precedence_over_font_substitution() {
+        let mut gibberish_page = mismatch_output(vec![score(ContextRenderer::Pdfjs, true)]);
+        gibberish_page.regions = vec![Region {
+            pixels: [0, 0, 100, 30],
+            page_space: None,
+            mismatched: 2000,
+            class: RegionClass::MissingInk,
+            shift: None,
+            reference_text: "ʮ\u{0005}ʲʡ\u{0003}\u{0003}".to_owned(),
+            safe_text: "מ\"עב     לו".to_owned(),
+            draws: Vec::new(),
+            annotation: None,
+        }];
+        assert_eq!(
+            page_verdict(&gibberish_page, 0.002, true, true),
+            PageVerdict {
+                status: Status::ReferenceOutlier,
+                signature: None,
+                outlier_reason: Some(OutlierReason::ReferenceGibberishText),
+            }
+        );
+
+        // Normal font substitution with clean text in both renderers stays FontSubstitution
+        // when only one context renderer agrees and there is no Identity CIDFont.
+        let mut normal_sub = mismatch_output(vec![score(ContextRenderer::Pdfjs, true)]);
+        normal_sub.regions = vec![Region {
+            pixels: [0, 0, 100, 30],
+            page_space: None,
+            mismatched: 600,
+            class: RegionClass::MissingInk,
+            shift: None,
+            reference_text: "Issue 5954".to_owned(),
+            safe_text: "Issue 5954".to_owned(),
+            draws: Vec::new(),
+            annotation: None,
+        }];
+        assert_eq!(
+            page_verdict(&normal_sub, 0.002, true, false).status,
+            Status::FontSubstitution
         );
     }
 }

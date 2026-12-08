@@ -272,23 +272,30 @@ impl Render<'_> {
         {
             web.close_tab(&process.stderr);
         }
-        let (status, signature) = match &output {
+        let verdict = match &output {
             None => {
                 let status = if process.timed_out {
                     Status::Timeout
                 } else {
                     Status::Crash
                 };
-                (status, Some(signature::process(status, &process)))
+                run::PageVerdict {
+                    status,
+                    signature: Some(signature::process(status, &process)),
+                    outlier_reason: None,
+                }
             }
-            Some(output) => run::page_verdict(output, self.args.tolerance, false),
+            Some(output) => run::page_verdict(output, self.args.tolerance, false, false),
         };
         Ok(PageResult {
-            status,
+            status: verdict.status,
             output,
             page,
             process,
-            signature: signature.map(|signature| signature::tagged(signature, self.args.renderer)),
+            signature: verdict
+                .signature
+                .map(|signature| signature::tagged(signature, self.args.renderer)),
+            outlier_reason: verdict.outlier_reason,
         })
     }
 
@@ -363,6 +370,9 @@ fn page_lines(result: &PageResult) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(signature) = &result.signature {
         lines.push(format!("- Signature: `{signature}`"));
+    }
+    if let Some(reason) = result.outlier_reason {
+        lines.push(format!("- {}", reason.explanation()));
     }
     if let Some(line) = report_case::render_line(&result.process) {
         lines.push(format!("- Safe-PDF render: {line}"));

@@ -33,6 +33,7 @@ mod safe_render;
 mod signature;
 mod source_hints;
 mod stream_graph;
+mod text_quality;
 mod trace_backend;
 mod web_render;
 mod worker;
