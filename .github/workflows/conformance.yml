@@ -214,6 +214,37 @@ jobs:
           enableCrossOsArchive: true
           fail-on-cache-miss: true
 
+      - name: Fetch base reads
+        id: fetch-base-reads
+        if: env.MODE == 'pr'
+        run: |
+          mkdir -p target/conformance/read-baseline
+          url="https://raw.githubusercontent.com/${{ github.repository }}/refs/heads/reads/reads/${{ env.BASE_SHA }}/${{ matrix.corpus }}.json"
+          if curl -sfL -o "target/conformance/read-baseline/${{ matrix.corpus }}.json" "$url"; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            rm -f "target/conformance/read-baseline/${{ matrix.corpus }}.json"
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore base reads
+        id: base-reads
+        if: env.MODE == 'pr' && steps.fetch-base-reads.outputs.hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: target/conformance/read-baseline/${{ matrix.corpus }}.json
+          key: conformance-reads-${{ matrix.corpus }}-${{ env.BASE_SHA }}
+
+      # Snapshot the restored main cargo target before the head build updates it, so any
+      # base-commit fallback reuses compiled third-party dependencies instead of building cold.
+      - name: Preserve cargo target for base build
+        if: env.MODE == 'pr' && steps.fetch-base-reads.outputs.hit != 'true' && steps.base-reads.outputs.cache-hit != 'true'
+        run: |
+          if [ -d target/regression ]; then
+            mkdir -p target/base-build
+            cp -al target/regression target/base-build/regression
+          fi
+
       - name: Read corpus
         run: cargo conformance run --corpus ${{ matrix.corpus }} --reference pdfium --read-only --jobs 4
 
@@ -251,19 +282,11 @@ jobs:
           path: target/conformance/read-baseline/${{ matrix.corpus }}.json
           key: conformance-reads-${{ matrix.corpus }}-${{ env.SAFE_SHA }}
 
-      - name: Restore base reads
-        id: base-reads
-        if: env.MODE == 'pr'
-        uses: actions/cache/restore@v4
-        with:
-          path: target/conformance/read-baseline/${{ matrix.corpus }}.json
-          key: conformance-reads-${{ matrix.corpus }}-${{ env.BASE_SHA }}
-
-      # No main run has cached the base commit's reads (it is still running, or its cache was
-      # evicted), so read the corpus at the base commit here. The result is not cached: this
-      # job also ran pull request code.
+      # No main run has published or cached the base commit's reads yet, so read the corpus at
+      # the base commit here using the pre-warmed target directory. The result is not cached:
+      # this job also ran pull request code.
       - name: Read corpus at the base commit
-        if: env.MODE == 'pr' && steps.base-reads.outputs.cache-hit != 'true'
+        if: env.MODE == 'pr' && steps.fetch-base-reads.outputs.hit != 'true' && steps.base-reads.outputs.cache-hit != 'true'
         continue-on-error: true
         run: |
           base="$RUNNER_TEMP/base"
@@ -301,6 +324,29 @@ jobs:
             target/conformance/${{ matrix.corpus }}/read-diff.json
           retention-days: 14
           if-no-files-found: ignore
+
+  # Persists reads.json of main commits to an orphan `reads` branch so PRs can fetch their
+  # base commit's baseline over HTTPS without relying on ephemeral Actions caches.
+  save-reads:
+    name: Save reads baseline
+    needs: [ target, reads ]
+    if: always() && needs.target.outputs.mode == 'main' && (needs.reads.result == 'success' || needs.reads.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Download read reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: reads-*
+          path: reads-artifacts
+      - name: Publish reads
+        env:
+          SAFE_SHA: ${{ needs.target.outputs.sha }}
+        run: .github/scripts/publish-reads.sh reads-artifacts
 
   # One comment per pull request, posted when a document reads worse or better than on the
   # base commit and kept up to date on later pushes. Runs only this repository's scripts.
