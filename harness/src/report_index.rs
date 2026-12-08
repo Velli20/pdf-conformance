@@ -3,7 +3,7 @@
 use crate::{
     baseline::{Baseline, Delta},
     fetch,
-    model::{CaseResult, ContextScore, PageOutput, RenderStats, Status},
+    model::{CaseResult, ContextScore, OutlierReason, PageOutput, RenderStats, Status},
     run::RunOptions,
 };
 use anyhow::Result;
@@ -44,10 +44,13 @@ pub struct IndexPage {
     /// Safe-PDF's render scored against each context renderer, for failing pages.
     #[serde(default)]
     pub context: Vec<ContextScore>,
-    /// True when the page fails against the reference while every context renderer agrees
-    /// with Safe-PDF.
+    /// True when the page is classified as a reference outlier (context consensus or
+    /// reference gibberish / Identity-CID fallback).
     #[serde(default)]
     pub reference_outlier: bool,
+    /// Why the page was classified as a reference outlier, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlier_reason: Option<OutlierReason>,
 }
 
 /// One case row of the index.
@@ -179,12 +182,12 @@ pub fn build(options: &RunOptions, results: &[CaseResult], baseline: &Baseline) 
                     .as_ref()
                     .and_then(|output| output.metrics.as_ref())
                     .map(|metrics| metrics.mismatch);
-                let reference_outlier = (page.status.is_failure()
-                    || page.status == Status::ReferenceOutlier)
-                    && page
-                        .output
-                        .as_ref()
-                        .is_some_and(PageOutput::reference_outlier);
+                let reference_outlier = page.status == Status::ReferenceOutlier
+                    || (page.status.is_failure()
+                        && page
+                            .output
+                            .as_ref()
+                            .is_some_and(PageOutput::reference_outlier));
                 reference_outliers =
                     reference_outliers.saturating_add(usize::from(reference_outlier));
                 IndexPage {
@@ -211,6 +214,7 @@ pub fn build(options: &RunOptions, results: &[CaseResult], baseline: &Baseline) 
                         .map(|output| output.context.clone())
                         .unwrap_or_default(),
                     reference_outlier,
+                    outlier_reason: page.outlier_reason,
                 }
             })
             .collect();
@@ -490,9 +494,25 @@ fn triage(index: &Index) -> Result<String> {
         )?;
     }
     if index.reference_outliers > 0 {
+        let mut by_reason = BTreeMap::<OutlierReason, usize>::new();
+        for page in index.cases.iter().flat_map(|case| &case.pages) {
+            if let Some(reason) = page.outlier_reason {
+                let entry = by_reason.entry(reason).or_default();
+                *entry = entry.saturating_add(1);
+            }
+        }
+        let breakdown = if by_reason.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = by_reason
+                .into_iter()
+                .map(|(reason, count)| format!("{count} {}", reason.label()))
+                .collect();
+            format!(" ({})", parts.join("; "))
+        };
         writeln!(
             text,
-            "{} pages differ from PDFium while both context renderers (pdf.js, WebKit) agree with Safe-PDF. \
+            "{} pages differ from PDFium but are classified as reference outliers{breakdown}. \
              They are reported as `reference_outlier`, count as expected, and are not filed as issues. \
              The viewer's *Reference outlier* filter lists them.\n",
             index.reference_outliers

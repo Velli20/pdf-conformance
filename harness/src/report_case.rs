@@ -235,10 +235,11 @@ fn page_section(
         )?;
     }
     if page.status == Status::ReferenceOutlier {
-        writeln!(
-            text,
-            "- Differs from PDFium, but both pdf.js and WebKit agree with Safe-PDF here. Expected, not a failure."
-        )?;
+        let explanation = page.outlier_reason.map_or(
+            "Differs from PDFium, but both pdf.js and WebKit agree with Safe-PDF here. Expected, not a failure.",
+            crate::model::OutlierReason::explanation,
+        );
+        writeln!(text, "- {explanation}")?;
     }
     if let Some(signature) = &page.signature
         && page.status.is_failure()

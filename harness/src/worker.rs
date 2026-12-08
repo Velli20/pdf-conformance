@@ -462,7 +462,14 @@ pub fn page(job: &PageJob<'_>) -> Result<()> {
                     .as_ref()
                     .map(|(_, layout)| glyph_boxes(layout, width, height))
                     .unwrap_or_default();
-                write_context(job, &mut output, &bytes, safe_image, &glyphs)?;
+                write_context(
+                    job,
+                    &mut output,
+                    &bytes,
+                    reference_image,
+                    safe_image,
+                    &glyphs,
+                )?;
             }
         }
         (reference_result, safe_result) => {
@@ -552,6 +559,7 @@ fn write_context(
     job: &PageJob<'_>,
     output: &mut PageOutput,
     bytes: &[u8],
+    reference: &RgbaImage,
     safe: &RgbaImage,
     glyphs: &[[u32; 4]],
 ) -> Result<()> {
@@ -559,6 +567,7 @@ fn write_context(
         bytes,
         password: job.password,
         page: job.page,
+        reference,
         safe,
         glyphs,
         tolerance: job.tolerance,

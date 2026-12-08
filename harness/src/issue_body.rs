@@ -956,6 +956,7 @@ mod tests {
             render: None,
             context: Vec::new(),
             reference_outlier: false,
+            outlier_reason: None,
         };
         let case = IndexCase {
             id: "clippath".to_owned(),
@@ -1003,6 +1004,7 @@ mod tests {
                 page: 0,
                 process: ProcessEvidence::default(),
                 signature: Some(SIGNATURE.to_owned()),
+                outlier_reason: None,
             }],
             dir: "clippath-1234abcd".to_owned(),
         };

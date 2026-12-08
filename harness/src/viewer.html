@@ -77,7 +77,7 @@ code { font-size: 12px; background: var(--bg); padding: 1px 4px; border-radius: 
   <select id="delta"><option value="">Any baseline change</option><option value="regressed">Regressed</option>
     <option value="improved">Improved</option><option value="new">New</option><option value="unchanged">Unchanged</option></select>
   <select id="signature"><option value="">All signatures</option></select>
-  <select id="context"><option value="">Any context</option><option value="outlier">Reference outlier (pdf.js and WebKit agree with Safe-PDF)</option></select>
+  <select id="context"><option value="">Any context</option><option value="outlier">Reference outlier (PDFium outlier)</option></select>
   <span class="pair-pick">Compare <select id="left" title="Left / underneath"></select> with
     <select id="right" title="Right / on top"></select> <button id="swap" title="Swap (s)">⇄</button></span>
   <input id="search" type="search" placeholder="Filter by case id">
@@ -102,10 +102,16 @@ let pairA = DEFAULT_PAIR[0], pairB = DEFAULT_PAIR[1];
 const label = (k) => RENDERERS.find(([key]) => key === k)?.[1] ?? k;
 const isRenderer = (k) => RENDERERS.some(([key]) => key === k);
 const percent = (v, digits = 2) => (v * 100).toFixed(digits) + "%";
+const OUTLIER_REASONS = {
+  context_consensus: "pdf.js and WebKit agree with Safe-PDF",
+  reference_gibberish_text: "PDFium extracted gibberish text while Safe-PDF rendered clean text",
+  identity_cid_fallback: "PDFium misrendered non-embedded Identity CIDFont while Safe-PDF and context agree",
+};
+const outlierReasonText = (reason) => OUTLIER_REASONS[reason] ?? "PDFium appears to be the odd one out";
 const rows = [];
 for (const c of data.cases) {
   if (c.pages.length === 0) rows.push({ c, p: null, status: c.status, mismatch: null, signature: c.signature, delta: c.delta });
-  for (const p of c.pages) rows.push({ c, p, status: p.status, mismatch: p.mismatch, signature: p.signature, delta: p.delta, outlier: !!p.reference_outlier });
+  for (const p of c.pages) rows.push({ c, p, status: p.status, mismatch: p.mismatch, signature: p.signature, delta: p.delta, outlier: !!p.reference_outlier, outlierReason: p.outlier_reason || null });
 }
 const failing = (s) => !["pass", "font_substitution", "reference_outlier", "no_reference", "unavailable"].includes(s);
 $("title").textContent = `${data.corpus} conformance`;
@@ -118,12 +124,19 @@ for (const cl of data.clusters) {
 }
 for (const id of ["left", "right"]) for (const [k, l] of RENDERERS) $(id).append(el("option", { value: k }, l));
 // The score the harness computed for a pair, in either order: PDFium against Safe-PDF (the
-// verdict's), or Safe-PDF against a context renderer. `null` when the harness did not score it.
+// verdict's), Safe-PDF against a context renderer, or PDFium against a context renderer.
+// `null` when the harness did not score it.
 function pairScore(r, a, b) {
   if (!r || !r.p) return null;
   if ([a, b].sort().join("|") === "ref|safe") return r.mismatch == null ? null : { mismatch: r.mismatch, matches: null };
-  const other = a === "safe" ? b : b === "safe" ? a : null;
-  return (other && (r.p.context || []).find((sc) => sc.renderer === other)) || null;
+  const safeOther = a === "safe" ? b : b === "safe" ? a : null;
+  if (safeOther) return (r.p.context || []).find((sc) => sc.renderer === safeOther) || null;
+  const refOther = a === "ref" ? b : b === "ref" ? a : null;
+  if (refOther) {
+    const sc = (r.p.context || []).find((s) => s.renderer === refOther);
+    return sc && sc.reference_mismatch != null ? { mismatch: sc.reference_mismatch, matches: null } : null;
+  }
+  return null;
 }
 function scoreText(sc) {
   if (!sc) return "not scored by the harness";
@@ -152,7 +165,7 @@ function render() {
     if (r.signature && failing(r.status)) { const s = document.createElement("div"); s.className = "sig"; s.textContent = r.signature; id.append(s); }
     const st = document.createElement("td");
     st.innerHTML = `<span class="status ${r.status}">${r.status}</span><div class="delta ${r.delta}">${r.delta}</div>` +
-      (r.outlier ? `<span class="outlier" title="pdf.js and WebKit agree with Safe-PDF">PDFium outlier</span>` : "");
+      (r.outlier ? `<span class="outlier" title="${outlierReasonText(r.outlierReason)}">PDFium outlier</span>` : "");
     const mm = document.createElement("td");
     const score = pairScore(r, pairA, pairB)?.mismatch;
     mm.textContent = score == null ? "" : (score * 100).toFixed(2) + "%";
@@ -200,7 +213,9 @@ function showDetail(r) {
   const scores = r.p && r.p.context ? r.p.context : [];
   if (scores.length) {
     const line = scores.map((sc) => `${label(sc.renderer)} ${scoreText(sc)}`).join(" · ");
-    d.append(el("div", { className: "sig" }, "Safe-PDF against " + line + (r.outlier ? " · PDFium may be the odd one out" : "")));
+    d.append(el("div", { className: "sig" }, "Safe-PDF against " + line + (r.outlier ? " · " + outlierReasonText(r.outlierReason) : "")));
+  } else if (r.outlier) {
+    d.append(el("div", { className: "sig" }, "Reference outlier · " + outlierReasonText(r.outlierReason)));
   }
   const links = el("div", { className: "links" });
   if (r.c.bundle) links.append(el("a", { href: base + "summary.md", target: "_blank" }, "summary.md"), el("a", { href: base + "report.json", target: "_blank" }, "report.json"));

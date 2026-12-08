@@ -57,6 +57,7 @@ type Objects<'reader> = ReadSession<'reader, ObjectCollection>;
 pub fn scan(reader: &ObjectReader<ObjectCollection>) -> Inventory {
     let mut features = BTreeMap::<String, usize>::new();
     let mut non_embedded = BTreeSet::new();
+    let mut non_embedded_identity_cid = BTreeSet::new();
     let objects = &mut reader.session();
     for object in reader.source().map.values() {
         let dictionary = match object {
@@ -70,7 +71,13 @@ pub fn scan(reader: &ObjectReader<ObjectCollection>) -> Inventory {
             }
             _ => continue,
         };
-        scan_dictionary(objects, dictionary, &mut features, &mut non_embedded);
+        scan_dictionary(
+            objects,
+            dictionary,
+            &mut features,
+            &mut non_embedded,
+            &mut non_embedded_identity_cid,
+        );
         walk(objects, object, 0, &mut features);
     }
     if !non_embedded.is_empty() {
@@ -90,6 +97,7 @@ pub fn scan(reader: &ObjectReader<ObjectCollection>) -> Inventory {
     Inventory {
         features: features.into_iter().collect(),
         non_embedded_fonts: non_embedded.into_iter().collect(),
+        non_embedded_identity_cid_fonts: non_embedded_identity_cid.into_iter().collect(),
         likely_crates,
     }
 }
@@ -147,6 +155,7 @@ fn scan_dictionary(
     dictionary: &Dictionary,
     features: &mut BTreeMap<String, usize>,
     non_embedded: &mut BTreeSet<String>,
+    non_embedded_identity_cid: &mut BTreeSet<String>,
 ) {
     let kind = get_name(objects, dictionary, b"Type");
     let subtype = get_name(objects, dictionary, b"Subtype");
@@ -159,6 +168,19 @@ fn scan_dictionary(
                 && let Some(font) = get_name(objects, dictionary, b"BaseFont")
             {
                 non_embedded.insert(font);
+            }
+            if subtype == "Type0"
+                && matches!(
+                    get_name(objects, dictionary, b"Encoding").as_deref(),
+                    Some("Identity-H" | "Identity-V")
+                )
+            {
+                scan_identity_cid_descendants(
+                    objects,
+                    dictionary,
+                    non_embedded,
+                    non_embedded_identity_cid,
+                );
             }
         }
         (Some("Annot"), Some(subtype)) => count(features, format!("annotation:{subtype}")),
@@ -261,5 +283,143 @@ fn walk(
             }
         }
         _ => {}
+    }
+}
+
+/// Checks a `Type0` font's `/DescendantFonts` for CIDFonts without an embedded font program.
+fn scan_identity_cid_descendants(
+    objects: &mut Objects<'_>,
+    type0: &Dictionary,
+    non_embedded: &mut BTreeSet<String>,
+    non_embedded_identity_cid: &mut BTreeSet<String>,
+) {
+    let Some(descendants_value) = type0.get(b"DescendantFonts") else {
+        return;
+    };
+    let Ok(resolved) = objects.resolve(descendants_value) else {
+        return;
+    };
+    let descendants: Vec<ObjectVariant> = match resolved.value() {
+        ObjectVariant::Array(items) => items.iter().cloned().collect(),
+        ObjectVariant::Dictionary(_) => vec![resolved.value().clone()],
+        _ => return,
+    };
+    let base_font = get_name(objects, type0, b"BaseFont");
+    for item in &descendants {
+        let Ok(resolved_desc) = objects.resolve(item) else {
+            continue;
+        };
+        let ObjectVariant::Dictionary(descendant) = resolved_desc.value() else {
+            continue;
+        };
+        let (embedded, descriptor_name) = match descendant
+            .get(b"FontDescriptor")
+            .and_then(|value| objects.resolve(value).ok())
+        {
+            Some(resolved_fd) => match resolved_fd.value() {
+                ObjectVariant::Dictionary(fd) => {
+                    let has_program = [&b"FontFile"[..], b"FontFile2", b"FontFile3"]
+                        .into_iter()
+                        .any(|key| fd.get(key).is_some());
+                    (has_program, get_name(objects, fd, b"FontName"))
+                }
+                _ => (false, None),
+            },
+            None => (false, None),
+        };
+        if !embedded {
+            let font_name = descriptor_name
+                .or_else(|| get_name(objects, descendant, b"BaseFont"))
+                .or_else(|| base_font.clone())
+                .unwrap_or_else(|| "Identity-CID".to_owned());
+            non_embedded.insert(font_name.clone());
+            non_embedded_identity_cid.insert(font_name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use pdf_document::reader::PdfReader;
+
+    fn scan_pdf(pdf: &[u8]) -> Inventory {
+        let report = PdfReader
+            .read_with_report(Bytes::copy_from_slice(pdf), None)
+            .unwrap();
+        scan(report.document().objects())
+    }
+
+    fn minimal_pdf(extra_objects: &[&str]) -> Vec<u8> {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F1 4 0 R >> >> >>",
+        ];
+        objects.extend_from_slice(extra_objects);
+        let mut out = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            let number = index.saturating_add(1);
+            out.push_str(&format!("{number} 0 obj\n{body}\nendobj\n"));
+        }
+        let xref_offset = out.len();
+        let count = objects.len().saturating_add(1);
+        out.push_str(&format!("xref\n0 {count}\n0000000000 65535 f \n"));
+        for offset in offsets {
+            out.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        out.push_str(&format!(
+            "trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+        ));
+        out.into_bytes()
+    }
+
+    #[test]
+    fn detects_non_embedded_identity_cid_fonts() {
+        let pdf = minimal_pdf(&[
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Arial /Encoding /Identity-H /DescendantFonts [5 0 R] >>",
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Arial /FontDescriptor 6 0 R >>",
+            "<< /Type /FontDescriptor /FontName /Arial >>",
+        ]);
+        let inv = scan_pdf(&pdf);
+        assert_eq!(inv.non_embedded_identity_cid_fonts, vec!["Arial"]);
+        assert!(inv.non_embedded_fonts.contains(&"Arial".to_owned()));
+
+        // Indirect /DescendantFonts array (as in issue19550.pdf).
+        let indirect = minimal_pdf(&[
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Arial,Bold /Encoding /Identity-V /DescendantFonts 5 0 R >>",
+            "[6 0 R]",
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Arial,Bold /FontDescriptor 7 0 R >>",
+            "<< /Type /FontDescriptor /FontName /Arial,Bold >>",
+        ]);
+        assert_eq!(
+            scan_pdf(&indirect).non_embedded_identity_cid_fonts,
+            vec!["Arial,Bold"]
+        );
+    }
+
+    #[test]
+    fn ignores_embedded_identity_cid_fonts_and_simple_fonts() {
+        let embedded = minimal_pdf(&[
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Arial /Encoding /Identity-H /DescendantFonts [5 0 R] >>",
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Arial /FontDescriptor 6 0 R >>",
+            "<< /Type /FontDescriptor /FontName /Arial /FontFile2 7 0 R >>",
+            "<< /Length 0 >>\nstream\n\nendstream",
+        ]);
+        assert!(
+            scan_pdf(&embedded)
+                .non_embedded_identity_cid_fonts
+                .is_empty()
+        );
+
+        let simple = minimal_pdf(&[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>",
+        ]);
+        let inv = scan_pdf(&simple);
+        assert!(inv.non_embedded_identity_cid_fonts.is_empty());
+        assert_eq!(inv.non_embedded_fonts, vec!["Times-Roman"]);
     }
 }
