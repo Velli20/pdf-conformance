@@ -140,7 +140,12 @@ pub struct Index {
 }
 
 /// Builds the index, comparing each outcome with the baseline.
-pub fn build(options: &RunOptions, results: &[CaseResult], baseline: &Baseline) -> Index {
+pub fn build(
+    options: &RunOptions,
+    results: &[CaseResult],
+    baseline: &Baseline,
+    reference_pdfium: Option<&str>,
+) -> Index {
     let mut totals = BTreeMap::<String, usize>::new();
     let mut page_totals = BTreeMap::<String, usize>::new();
     let mut clusters = BTreeMap::<String, ClusterAccumulator>::new();
@@ -261,7 +266,12 @@ pub fn build(options: &RunOptions, results: &[CaseResult], baseline: &Baseline) 
         corpus_root: options.root.display().to_string(),
         corpus_revision: fetch::revision(&options.root),
         pdfium: options.pdfium.as_ref().map_or_else(
-            || "official pdfium_tests golden images".to_owned(),
+            || {
+                reference_pdfium.map_or_else(
+                    || "official pdfium_tests golden images".to_owned(),
+                    str::to_owned,
+                )
+            },
             |library| {
                 fetch::pdfium_identity(library)
                     .map_or_else(|error| error.to_string(), |id| format!("PDFium {id}"))

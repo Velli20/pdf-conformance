@@ -84,6 +84,8 @@ impl WebEndpoints {
 pub struct Sites {
     /// Builds and serves the `web-canvas` package, for Safe-PDF rendering in the browser.
     pub safe_pdf: bool,
+    /// Prebuilt `web-canvas` package directory; skips running `cargo xtask web-canvas`.
+    pub web_pkg: Option<PathBuf>,
     /// Unpacked `pdfjs-dist` package served under `/pdfjs/`.
     pub pdfjs: Option<PathBuf>,
 }
@@ -100,8 +102,16 @@ impl WebHost {
     /// else the first Chrome found in the usual places.
     pub fn start(chrome: Option<PathBuf>, sites: Sites) -> Result<Self> {
         let chrome = find_chrome(chrome)?;
+        let pkg = if sites.safe_pdf {
+            Some(match sites.web_pkg {
+                Some(dir) => validate_package(dir)?,
+                None => build_package()?,
+            })
+        } else {
+            None
+        };
         let files = Files {
-            pkg: sites.safe_pdf.then(build_package).transpose()?,
+            pkg,
             pdfjs: sites.pdfjs,
         };
         let server = serve(files)?;
@@ -255,6 +265,22 @@ fn find_chrome(explicit: Option<PathBuf>) -> Result<PathBuf> {
                  --chrome / CHROME_PATH (nothing is downloaded)"
             )
         })
+}
+
+/// Validates a prebuilt `web-canvas` package directory.
+fn validate_package(dir: PathBuf) -> Result<PathBuf> {
+    if !dir.is_dir() {
+        bail!("web-canvas package directory {} not found", dir.display());
+    }
+    let entry = dir.join("web_canvas_example.js");
+    if !entry.is_file() {
+        bail!(
+            "web-canvas package {} is missing {}",
+            dir.display(),
+            entry.display()
+        );
+    }
+    Ok(dir)
 }
 
 /// Builds the optimized `web-canvas` package and returns its directory.
@@ -595,5 +621,28 @@ impl Session {
             .pointer_mut("/result/value")
             .map(Value::take)
             .unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_package_checks_directory_and_entry_script() {
+        let dir =
+            std::env::temp_dir().join(format!("pdf-conformance-web-pkg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(validate_package(dir.clone()).is_err());
+
+        fs::create_dir_all(&dir).unwrap();
+        assert!(validate_package(dir.clone()).is_err());
+
+        fs::write(dir.join("web_canvas_example.js"), "// stub").unwrap();
+        let validated = validate_package(dir.clone()).unwrap();
+        assert_eq!(validated, dir);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

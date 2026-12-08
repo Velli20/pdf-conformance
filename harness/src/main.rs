@@ -23,6 +23,7 @@ mod pdfium_build;
 mod process;
 mod read_diff;
 mod reference;
+mod reference_reads;
 mod regions;
 mod render;
 mod report_case;
@@ -119,16 +120,54 @@ enum Command {
         /// Compare against reference images in `<dir>/<case dir>/pN-ref.png` instead.
         #[arg(long, conflicts_with = "reference")]
         reference_images: Option<PathBuf>,
+        /// Cached PDFium read outcomes (`reference-reads.json`), used with `--read-only` to
+        /// skip opening PDFs in PDFium.
+        #[arg(long, conflicts_with = "page")]
+        reference_reads: Option<PathBuf>,
         /// Only read each document and count its pages with Safe-PDF and the reference;
         /// render and compare no page.
         #[arg(long, conflicts_with = "page")]
         read_only: bool,
+        /// Prebuilt `web-canvas` package directory for `--renderer web`; skips running
+        /// `cargo xtask web-canvas`.
+        #[arg(long, env = "CONFORMANCE_WEB_PKG")]
+        web_pkg: Option<PathBuf>,
         /// Unpacked `pdfjs-dist` package: draws failing pages with pdf.js in Chrome for context.
         #[arg(long, env = "PDFJS_DIST")]
         pdfjs: Option<PathBuf>,
         /// PDFKit renders from `pdfkit/render.swift`: shows failing pages as WebKit draws them.
         #[arg(long)]
         webkit_images: Option<PathBuf>,
+    },
+    /// Collect PDFium document-open outcomes (`reference-reads.json`) for a corpus without
+    /// running Safe-PDF.
+    ReferenceReads {
+        #[arg(long, value_enum)]
+        corpus: CorpusKind,
+        /// Corpus checkout (default: target/conformance/corpora/<corpus>).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Only cases whose id contains this text.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Only the case with exactly this id; repeat for several cases.
+        #[arg(long, conflicts_with = "filter")]
+        case: Vec<String>,
+        /// Parallel workers.
+        #[arg(short, long, default_value_t = run::default_jobs())]
+        jobs: usize,
+        /// Seconds before a worker is killed.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// MiB of resident memory before a worker is killed; 0 is unlimited.
+        #[arg(long, default_value_t = process::DEFAULT_MEMORY_LIMIT_MIB)]
+        memory_limit: u64,
+        /// PDFium shared library (default: the one built by `setup-pdfium`).
+        #[arg(long, env = "PDFIUM_LIBRARY")]
+        pdfium: Option<PathBuf>,
+        /// Output JSON path (default: <corpus root>/reference-reads.json).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Compare the read outcomes of the last run with an earlier run's `reads.json` and write
     /// `read-diff.md` and `read-diff.json` next to the last run.
@@ -204,6 +243,10 @@ enum WorkerCommand {
         pdfium: Option<PathBuf>,
         #[arg(long)]
         reference_images: Option<PathBuf>,
+        #[arg(long)]
+        skip_safe: bool,
+        #[arg(long)]
+        skip_reference: bool,
     },
     Page {
         #[arg(long)]
@@ -278,12 +321,20 @@ fn main() -> Result<ExitCode> {
             reference,
             pdfium,
             reference_images,
+            reference_reads,
             read_only,
+            web_pkg,
             pdfjs,
             webkit_images,
         } => {
             if !(scale.is_finite() && scale > 0.0) {
                 bail!("--scale must be positive");
+            }
+            if reference_reads.is_some() && !read_only {
+                bail!("--reference-reads can only be used with --read-only");
+            }
+            if web_pkg.is_some() && renderer != Renderer::Web {
+                bail!("--web-pkg can only be used with --renderer web");
             }
             if renderer == Renderer::Web {
                 if read_only {
@@ -302,6 +353,7 @@ fn main() -> Result<ExitCode> {
             });
             let pdfium = match reference {
                 _ if reference_images.is_some() => None,
+                _ if read_only && reference_reads.is_some() => None,
                 ReferenceKind::Goldens if corpus == CorpusKind::Pdfjs => {
                     bail!("the pdf.js corpus has no golden images; use --reference pdfium")
                 }
@@ -329,13 +381,45 @@ fn main() -> Result<ExitCode> {
                 tolerance,
                 pdfium,
                 reference_images: reference_images.map(std::path::absolute).transpose()?,
+                reference_reads: reference_reads.map(std::path::absolute).transpose()?,
                 read_only,
+                web_pkg: web_pkg.map(std::path::absolute).transpose()?,
                 pdfjs: pdfjs.map(std::path::absolute).transpose()?,
                 webkit_images: webkit_images.map(std::path::absolute).transpose()?,
             };
             if run::run(&options)? {
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        Command::ReferenceReads {
+            corpus,
+            root,
+            filter,
+            case,
+            jobs,
+            timeout,
+            memory_limit,
+            pdfium,
+            out,
+        } => {
+            let root = root.unwrap_or_else(|| corpus::default_root(corpus));
+            let root = root
+                .canonicalize()
+                .or_else(|_| std::path::absolute(&root))?;
+            let out = match out {
+                Some(path) => std::path::absolute(path)?,
+                None => root.join(reference_reads::REFERENCE_READS_FILE),
+            };
+            reference_reads::run(&reference_reads::ReferenceReadOptions {
+                kind: corpus,
+                root,
+                filter,
+                cases: case,
+                jobs,
+                limits: process::Limits::new(Duration::from_secs(timeout), memory_limit),
+                pdfium: pdfium_library(pdfium)?,
+                out,
+            })?;
         }
         Command::Show {
             corpus,
@@ -396,11 +480,15 @@ fn main() -> Result<ExitCode> {
             password,
             pdfium,
             reference_images,
+            skip_safe,
+            skip_reference,
         }) => worker::read(
             &pdf,
             password.as_deref(),
             pdfium.as_deref(),
             reference_images.as_deref(),
+            skip_safe,
+            skip_reference,
         )?,
         Command::Worker(WorkerCommand::Page {
             pdf,

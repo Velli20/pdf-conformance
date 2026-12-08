@@ -63,6 +63,10 @@ pub struct RenderArgs {
     /// Chromium).
     #[arg(long, env = "CHROME_PATH")]
     pub chrome: Option<PathBuf>,
+    /// Prebuilt `web-canvas` package directory for `--renderer web`; skips running
+    /// `cargo xtask web-canvas`.
+    #[arg(long, env = "CONFORMANCE_WEB_PKG")]
+    pub web_pkg: Option<PathBuf>,
 }
 
 /// Where the reference image of the page comes from.
@@ -146,6 +150,7 @@ pub fn run(args: &RenderArgs) -> Result<bool> {
             args.chrome.clone(),
             Sites {
                 safe_pdf: true,
+                web_pkg: args.web_pkg.clone(),
                 pdfjs: None,
             },
         )?),

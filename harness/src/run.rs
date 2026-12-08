@@ -4,7 +4,9 @@ use crate::{
     baseline::Baseline,
     corpus::{self, CorpusKind, Renderer, Target},
     model::{Case, CaseResult, OutlierReason, PageOutput, PageResult, ReadOutput, Status},
-    process, read_diff, report_case, report_index, signature, text_quality,
+    process, read_diff,
+    reference_reads::ReferenceReads,
+    report_case, report_index, signature, text_quality,
     web_render::{Sites, WebHost},
     worker,
 };
@@ -104,8 +106,14 @@ pub struct RunOptions {
     /// Directory of published reference images, one `<case dir>/pN-ref.png` per page;
     /// `None` with no PDFium uses the corpus's golden images.
     pub reference_images: Option<PathBuf>,
+    /// Cached PDFium read outcomes (`reference-reads.json`), used in `--read-only` mode to
+    /// skip opening PDFs in PDFium.
+    pub reference_reads: Option<PathBuf>,
     /// Only read each document and count its pages; no page is rendered or compared.
     pub read_only: bool,
+    /// Prebuilt `web-canvas` package directory for `--renderer web`; skips running
+    /// `cargo xtask web-canvas`.
+    pub web_pkg: Option<PathBuf>,
     /// Unpacked `pdfjs-dist` package; failing pages are drawn with pdf.js for context.
     pub pdfjs: Option<PathBuf>,
     /// PDFKit renders, one `<PDF path relative to the corpus root>/pN.png` per page; failing
@@ -177,12 +185,18 @@ pub fn run(options: &RunOptions) -> Result<bool> {
     )?;
     let out = corpus::output_dir(options.target());
     fs::create_dir_all(out.join("cases"))?;
+    let reference_reads = options
+        .reference_reads
+        .as_deref()
+        .map(ReferenceReads::load)
+        .transpose()?;
     let browser_needed = options.renderer == Renderer::Web || options.pdfjs.is_some();
     let web = if browser_needed && !options.read_only {
         Some(WebHost::start(
             options.chrome.clone(),
             Sites {
                 safe_pdf: options.renderer == Renderer::Web,
+                web_pkg: options.web_pkg.clone(),
                 pdfjs: options.pdfjs.clone(),
             },
         )?)
@@ -192,7 +206,7 @@ pub fn run(options: &RunOptions) -> Result<bool> {
     let total = cases.len();
     let read = AtomicUsize::new(0);
     let runs = in_parallel(options.jobs, &cases, |_, case| {
-        let run = read_case(options, &out, case);
+        let run = read_case(options, &out, case, reference_reads.as_ref());
         let finished = read.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         match &run {
             Ok(run) if run.pages.is_empty() => println!(
@@ -253,7 +267,12 @@ pub fn run(options: &RunOptions) -> Result<bool> {
 
     drop(web);
     let baseline = Baseline::load(&corpus::baseline_path(options.target()))?;
-    let index = report_index::build(options, &results, &baseline);
+    let index = report_index::build(
+        options,
+        &results,
+        &baseline,
+        reference_reads.as_ref().map(|reads| reads.pdfium.as_str()),
+    );
     for result in &results {
         report_case::write(options, &out, result, &index)?;
     }
@@ -307,7 +326,12 @@ pub fn case_dir(id: &str) -> String {
 
 /// Reads a case and picks the pages to render. A case decided by its read (missing file,
 /// crash, timeout, `--read-only`) comes back without pages.
-fn read_case(options: &RunOptions, out: &Path, case: &Case) -> Result<CaseRun> {
+fn read_case(
+    options: &RunOptions,
+    out: &Path,
+    case: &Case,
+    reference_reads: Option<&ReferenceReads>,
+) -> Result<CaseRun> {
     let dir = case_dir(&case.id);
     let case_out = out.join("cases").join(&dir);
     if case_out.exists() {
@@ -341,14 +365,23 @@ fn read_case(options: &RunOptions, out: &Path, case: &Case) -> Result<CaseRun> {
         .is_some_and(|md5| *md5 != format!("{:x}", Md5::digest(&bytes)));
     drop(bytes);
 
+    let cached_reference = options
+        .read_only
+        .then_some(reference_reads)
+        .flatten()
+        .filter(|reads| reads.cases.contains_key(&case.id));
     let mut command = process::worker_command()?;
     command.arg("read").arg("--pdf").arg(&case.path);
-    add_reference(&mut command, options, &result.dir);
+    if cached_reference.is_some() {
+        command.arg("--skip-reference");
+    } else {
+        add_reference(&mut command, options, &result.dir);
+    }
     if let Some(password) = &case.password {
         command.arg("--password").arg(password);
     }
     let (read, evidence) = process::execute::<ReadOutput>(command, options.limits)?;
-    let Some(read) = read else {
+    let Some(mut read) = read else {
         result.status = if evidence.timed_out {
             Status::Timeout
         } else {
@@ -358,6 +391,9 @@ fn read_case(options: &RunOptions, out: &Path, case: &Case) -> Result<CaseRun> {
         result.read_process = Some(evidence);
         return Ok(run);
     };
+    if let Some(reads) = cached_reference {
+        reads.apply_to_read(&case.id, &mut read);
+    }
     result.read_process = Some(evidence);
     if let Some(error) = &read.safe_error {
         result.status = Status::ReadError;
