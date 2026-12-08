@@ -335,7 +335,9 @@ fn rerun(args: &ReproArgs, pages_repo: &str, selection: &Selection) -> Result<bo
         // Without published images, the pdfium corpus falls back to its golden images and
         // the pdf.js corpus has no reference at all.
         reference_images: selection.index.is_some().then_some(references),
+        reference_reads: None,
         read_only: selection.read_only,
+        web_pkg: None,
         // Reproducing checks Safe-PDF against the reference only; context renders do not
         // decide whether a case still fails.
         pdfjs: None,

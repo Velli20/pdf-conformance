@@ -98,60 +98,66 @@ pub fn read(
     password: Option<&str>,
     pdfium: Option<&Path>,
     reference_images: Option<&Path>,
+    skip_safe: bool,
+    skip_reference: bool,
 ) -> Result<()> {
     let bytes = Bytes::from(fs::read(pdf)?);
     let mut output = ReadOutput::default();
-    stage("safe-read");
-    match read_safe(bytes.clone(), password) {
-        Ok(report) => {
-            output.diagnostics = report
-                .diagnostics()
-                .iter()
-                .map(|diagnostic| Diagnostic {
-                    kind: format!("{:?}", diagnostic.kind),
-                    page: diagnostic.page,
-                    object: diagnostic
-                        .object
-                        .map(|id| format!("{} {}", id.number, id.generation)),
-                    byte_offset: diagnostic.byte_offset,
-                    message: diagnostic.message.clone(),
-                    backtrace: diagnostic.trace.full_backtrace(),
-                })
-                .collect();
-            let document = report.document();
-            output.safe_pages = Some(document.pages.len());
-            stage("inventory");
-            output.inventory = inventory::scan(document.objects());
+    if !skip_safe {
+        stage("safe-read");
+        match read_safe(bytes.clone(), password) {
+            Ok(report) => {
+                output.diagnostics = report
+                    .diagnostics()
+                    .iter()
+                    .map(|diagnostic| Diagnostic {
+                        kind: format!("{:?}", diagnostic.kind),
+                        page: diagnostic.page,
+                        object: diagnostic
+                            .object
+                            .map(|id| format!("{} {}", id.number, id.generation)),
+                        byte_offset: diagnostic.byte_offset,
+                        message: diagnostic.message.clone(),
+                        backtrace: diagnostic.trace.full_backtrace(),
+                    })
+                    .collect();
+                let document = report.document();
+                output.safe_pages = Some(document.pages.len());
+                stage("inventory");
+                output.inventory = inventory::scan(document.objects());
+            }
+            Err(error) => output.safe_error = Some(safe_render::error_detail(&error)),
         }
-        Err(error) => output.safe_error = Some(safe_render::error_detail(&error)),
     }
-    stage("reference-open");
-    match (pdfium, reference_images) {
-        (_, Some(dir)) => match published_page_count(dir) {
-            0 => {
-                output.reference_error = Some(format!(
-                    "no published reference images in {}",
-                    dir.display()
-                ))
-            }
-            pages => output.reference_pages = Some(pages),
-        },
-        (Some(library), None) => {
-            let pdfium = reference::load(library)?;
-            match pdfium.load_pdf_from_byte_slice(&bytes, password) {
-                Ok(document) => {
-                    output.reference_pages = usize::try_from(document.pages().len()).ok();
+    if !skip_reference {
+        stage("reference-open");
+        match (pdfium, reference_images) {
+            (_, Some(dir)) => match published_page_count(dir) {
+                0 => {
+                    output.reference_error = Some(format!(
+                        "no published reference images in {}",
+                        dir.display()
+                    ))
                 }
-                Err(error) => output.reference_error = Some(error.to_string()),
+                pages => output.reference_pages = Some(pages),
+            },
+            (Some(library), None) => {
+                let pdfium = reference::load(library)?;
+                match pdfium.load_pdf_from_byte_slice(&bytes, password) {
+                    Ok(document) => {
+                        output.reference_pages = usize::try_from(document.pages().len()).ok();
+                    }
+                    Err(error) => output.reference_error = Some(error.to_string()),
+                }
             }
+            (None, None) => match golden::page_count(pdf) {
+                0 => {
+                    output.reference_error =
+                        Some("the corpus has no golden images for this PDF".to_owned())
+                }
+                pages => output.reference_pages = Some(pages),
+            },
         }
-        (None, None) => match golden::page_count(pdf) {
-            0 => {
-                output.reference_error =
-                    Some("the corpus has no golden images for this PDF".to_owned())
-            }
-            pages => output.reference_pages = Some(pages),
-        },
     }
     println!("{}", serde_json::to_string(&output)?);
     Ok(())
