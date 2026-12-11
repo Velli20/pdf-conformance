@@ -436,6 +436,11 @@ jobs:
           enableCrossOsArchive: true
           fail-on-cache-miss: true
 
+      # PDFium and pdf.js bundle no CJK faces and substitute non-embedded CJK fonts from the
+      # system; without one they leave that text out of the reference images.
+      - name: Install CJK fonts
+        run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+
       - name: Install pdf.js
         run: .github/scripts/install-pdfjs.sh "$RUNNER_TEMP/pdfjs"
 
