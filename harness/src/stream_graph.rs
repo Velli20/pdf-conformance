@@ -175,10 +175,8 @@ fn nodes(resources: &Resources) -> Vec<Result<Node, String>> {
             nodes.push(pattern_node(name, handle).transpose());
         }
     }
-    for (name, resource) in sorted(&resources.ext_g_states) {
-        if let Resource::ExternalGraphicsState(handle) = resource {
-            nodes.extend(soft_mask_nodes(name, handle).into_iter().map(Some));
-        }
+    for (name, handle) in sorted(&resources.ext_g_states) {
+        nodes.extend(soft_mask_nodes(name, handle).into_iter().map(Some));
     }
     nodes.into_iter().flatten().collect()
 }
